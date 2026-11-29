@@ -270,6 +270,16 @@ endif()
 # duplicate-symbol or missing-declaration bug into code that is already validated against the real artifact.
 add_library(strata_artifact INTERFACE)
 target_include_directories(strata_artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_executable(strata-gigachat4-check EXCLUDE_FROM_ALL src/gigachat4/check.cpp src/gigachat4/model.cpp)
+target_link_libraries(strata-gigachat4-check PRIVATE strata_artifact)
+if(STRATA_ENABLE_CUDA)
+  add_library(strata_gigachat4_cuda STATIC EXCLUDE_FROM_ALL
+    src/gigachat4/gated_norm.cu src/kernels/cuda/fused_gdn.cu)
+  target_include_directories(strata_gigachat4_cuda PUBLIC include)
+  target_link_libraries(strata_gigachat4_cuda PUBLIC CUDA::cudart)
+  add_executable(strata-gigachat4-cuda-check EXCLUDE_FROM_ALL src/gigachat4/cuda_check.cpp src/gigachat4/model.cpp)
+  target_link_libraries(strata-gigachat4-cuda-check PRIVATE strata_artifact strata_gigachat4_cuda)
+endif()
 target_link_libraries(strata_artifact INTERFACE strata_warnings)
 
 add_executable(strata-gguf src/artifact/gguf_reader.cpp)

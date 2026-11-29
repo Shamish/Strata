@@ -1,6 +1,7 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/gigachat4/recurrent.cuh"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +18,7 @@ constexpr int RPG = S / RG;     // 32 rows per thread
 
 // SILU: the output gate is SiLU(z) (Qwen3.6, qwen35moe) instead of sigmoid(z) (Flash-Next); a compile-time flag, so
 // the sigmoid instantiation is the kernel it was.
-template <bool SILU>
+template <bool SILU, bool GIGACHAT = false>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict__ state, const float* __restrict__ q,
                                                                const float* __restrict__ k, const float* __restrict__ v,
                                                                const float* __restrict__ gate,
@@ -33,7 +34,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     const int col = threadIdx.x;          // 0..127
     const int rg = threadIdx.y;           // 0..3
     const int tid = rg * S + col;
-    const int qh = head % h_k;
+    const int qh = GIGACHAT ? head / (h_v / h_k) : head % h_k;
     if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
@@ -72,7 +73,10 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
         const float scale = rsqrtf(ss / (float) S + eps);
         const float zz = z[head * S + col];
         if constexpr (SILU) y[head * S + col] = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
-        else y[head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+        else {
+            const float gate_scale = GIGACHAT ? 2.0f : 1.0f;
+            y[head * S + col] = gate_scale * (oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz))));
+        }
     }
 }
 
@@ -184,3 +188,19 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
 }
 
 }  // namespace strata::kernels
+
+namespace strata::gigachat4 {
+
+cudaError_t recurrent_step_cuda(float* state, const float* q, const float* k, const float* v,
+                               const float* log_decay, const float* beta, const float* z,
+                               const float* rms_weight, float* output, float epsilon,
+                               cudaStream_t stream) {
+    if (!(epsilon > 0.0f)) return cudaErrorInvalidValue;
+    constexpr int key_heads = 16;
+    constexpr int value_heads = 32;
+    kernels::gdn_step_norm_kernel<false, true><<<value_heads, dim3(kernels::S, kernels::RG), 0, stream>>>(
+        state, q, k, v, log_decay, beta, z, rms_weight, epsilon, output, key_heads, value_heads);
+    return cudaGetLastError();
+}
+
+}  // namespace strata::gigachat4
