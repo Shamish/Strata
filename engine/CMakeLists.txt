@@ -926,12 +926,16 @@ endif()
 strata_cpu_tests()
 
 if(STRATA_ENABLE_CUDA AND TARGET strata_quant)
-  add_library(strata_gigachat4_mla STATIC EXCLUDE_FROM_ALL src/gigachat4/sparse_mla.cu)
+  add_library(strata_gigachat4_mla STATIC EXCLUDE_FROM_ALL
+    src/gigachat4/sparse_mla.cu src/gigachat4/sparse_top_k.cu)
   set_target_properties(strata_gigachat4_mla PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   target_include_directories(strata_gigachat4_mla PUBLIC include)
   target_link_libraries(strata_gigachat4_mla PUBLIC CUDA::cudart CUDA::cublas)
   add_executable(strata-gigachat4-mla-check EXCLUDE_FROM_ALL src/gigachat4/sparse_mla_check.cpp)
   target_link_libraries(strata-gigachat4-mla-check PRIVATE strata_gigachat4_mla)
+  add_executable(strata-gigachat4-topk-check EXCLUDE_FROM_ALL src/gigachat4/sparse_top_k_check.cu)
+  set_target_properties(strata-gigachat4-topk-check PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+  target_link_libraries(strata-gigachat4-topk-check PRIVATE strata_gigachat4_mla)
   add_library(strata_gigachat4_engine STATIC EXCLUDE_FROM_ALL
     src/gigachat4/dense_recurrent.cu src/gigachat4/sparse_projection.cu
     src/gigachat4/moe.cu src/gigachat4/mtp.cu src/gigachat4/session.cu)

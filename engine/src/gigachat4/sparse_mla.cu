@@ -2,7 +2,7 @@
 #include "strata/gigachat4/dense_recurrent.cuh"
 
 #include <cublas_v2.h>
-#include <cub/device/device_radix_sort.cuh>
+#include "sparse_top_k.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -170,10 +170,9 @@ struct SparseMlaWorkspace::Impl {
     int capacity;
     cudaStream_t stream;
     Blas blas;
-    DeviceArray<float> dots, scores, sorted_scores, partial;
-    DeviceArray<int> ids, sorted_ids;
-    DeviceArray<unsigned char> sort_memory;
-    size_t sort_bytes = 0;
+    DeviceArray<float> dots, scores, partial;
+    DeviceArray<int> ids;
+    std::unique_ptr<SparseTopK> top_k;
 
     Impl(int context, cudaStream_t s) : capacity(context), stream(s), blas(s) {
         if (capacity <= 0 || capacity > 1048576) throw std::runtime_error("Invalid GigaChat4 MLA context");
@@ -181,12 +180,8 @@ struct SparseMlaWorkspace::Impl {
         if (capacity <= indexer_top_k) return;
         dots.allocate(static_cast<size_t>(indexer_heads) * capacity * index_query_tile);
         scores.allocate(capacity);
-        sorted_scores.allocate(capacity);
         ids.allocate(capacity);
-        sorted_ids.allocate(capacity);
-        check(cub::DeviceRadixSort::SortPairsDescending(nullptr, sort_bytes, scores.data(), sorted_scores.data(),
-                                                       ids.data(), sorted_ids.data(), capacity, 0, 32, stream));
-        sort_memory.allocate(sort_bytes);
+        top_k = std::make_unique<SparseTopK>(capacity, stream);
     }
 
     const int* select(const float* index_dots, const float* index_weights, int stride, int count) {
@@ -194,11 +189,7 @@ struct SparseMlaWorkspace::Impl {
         weighted_relu<<<(count + threads - 1) / threads, threads, 0, stream>>>(
             index_dots, index_weights, stride, count, scores.data(), ids.data());
         check(cudaGetLastError());
-        size_t bytes = sort_bytes;
-        check(cub::DeviceRadixSort::SortPairsDescending(sort_memory.data(), bytes, scores.data(),
-                                                       sorted_scores.data(), ids.data(), sorted_ids.data(),
-                                                       count, 0, 32, stream));
-        return sorted_ids.data();
+        return top_k->select(scores.data(), ids.data(), count);
     }
 
     void finish(const __half* keys, const float* query, const int* chosen, float* output, int count, float scale) {
