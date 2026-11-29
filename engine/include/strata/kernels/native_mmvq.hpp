@@ -159,20 +159,24 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream);
 // CUDA only. Output rows are packed by slot. ids[slot] on device selects
 // its GGUF matrix. The caller ensures every ID is in range. Q8_1 inputs are
-// packed by input row. Every consecutive slots_per_input slots share one row.
+// packed by input row. Each input row serves 1 or 8 consecutive slots.
 void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1, float* y,
                                const int32_t* ids, int n_in, int n_out, int slots,
                                int slots_per_input, void* stream);
 
-struct IndexedExpertPair {
-    int32_t expert, first, second;
+inline constexpr int expert_group_slots = 4;
+
+struct IndexedExpertGroup {
+    int32_t expert;
+    int32_t slots[expert_group_slots];
 };
 
-// CUDA only. Each pair shares a weight row while writing its original slots.
-// second == -1 represents a singleton. Pair metadata resides on the device.
-void native_mmvq_q4_q6_paired(int type, const void* weights, const void* x_q8_1, float* output,
-                              const IndexedExpertPair* pairs, const int32_t* pair_count,
-                              int n_in, int n_out, int slots, int slots_per_input, void* stream);
+// CUDA only. A group reuses weight fragments for up to four token slots.
+// Unused group slots contain -1. Each input row serves 1 or 8 slots.
+// Group metadata resides on the device.
+void native_mmvq_q4_q6_grouped(int type, const void* weights, const void* x_q8_1, float* output,
+                               const IndexedExpertGroup* groups, const int32_t* group_count,
+                               int n_in, int n_out, int slots, int slots_per_input, void* stream);
 
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / shape / input, in ONE launch,
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).

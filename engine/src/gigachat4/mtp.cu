@@ -56,10 +56,10 @@ struct MtpDraft::Impl {
     Norm embedding_norm, hidden_norm, before_attn, after_attn, before_ffn, after_ffn, head_norm;
     SparseAttention attention;
     detail::DenseFeedForward ffn;
-    Buffer e{hidden_width * prefill_rows * sizeof(float)}, h{hidden_width * prefill_rows * sizeof(float)},
-        fused{merged_width * prefill_rows * sizeof(float)}, residual{hidden_width * prefill_rows * sizeof(float)},
-        norm{hidden_width * prefill_rows * sizeof(float)}, activation{hidden_width * prefill_rows * sizeof(float)};
-    Buffer quantized{kernels::native_q8_1_bytes(merged_width, prefill_rows)};
+    Buffer e{hidden_width * max_prefill_rows * sizeof(float)}, h{hidden_width * max_prefill_rows * sizeof(float)},
+        fused{merged_width * max_prefill_rows * sizeof(float)}, residual{hidden_width * max_prefill_rows * sizeof(float)},
+        norm{hidden_width * max_prefill_rows * sizeof(float)}, activation{hidden_width * max_prefill_rows * sizeof(float)};
+    Buffer quantized{kernels::native_q8_1_bytes(merged_width) * max_prefill_rows};
 
     Impl(const GgufFile& f, int context, cudaStream_t s)
         : stream(s), eps(detail::epsilon(f)), limit(read_limit(f)),
@@ -77,7 +77,7 @@ struct MtpDraft::Impl {
 
     void step(SparseMlaWorkspace& workspace, const int32_t* tokens, const float* previous,
               float* hidden, float* logits, int rows) {
-        if (!tokens || !previous || rows <= 0 || rows > prefill_rows)
+        if (!tokens || !previous || rows <= 0 || rows > max_prefill_rows)
             throw std::runtime_error("Invalid GigaChat4 MTP inputs");
         const int n = hidden_width * rows;
         const int blocks = (n + threads - 1) / threads;
@@ -87,7 +87,7 @@ struct MtpDraft::Impl {
         hidden_norm.apply(previous, h.floats(), eps, stream, rows);
         concat<<<blocks, threads, 0, stream>>>(e.floats(), h.floats(), fused.floats(), n);
         check(cudaGetLastError());
-        kernels::native_quantize_q8_1(fused.floats(), quantized.data(), merged_width, rows, stream);
+        kernels::native_quantize_q8_1_batch(fused.floats(), quantized.data(), merged_width, rows, stream);
         merge.project(quantized.data(), residual.floats(), stream, rows);
         before_attn.apply(residual.floats(), norm.floats(), eps, stream, rows);
         const bool kv_only = !hidden && !logits;
@@ -106,7 +106,7 @@ struct MtpDraft::Impl {
         float* normalized = hidden ? hidden : norm.floats();
         head_norm.apply(residual.floats(), normalized, eps, stream, rows);
         if (logits) {
-            kernels::native_quantize_q8_1(normalized, quantized.data(), hidden_width, rows, stream);
+            kernels::native_quantize_q8_1_batch(normalized, quantized.data(), hidden_width, rows, stream);
             head.project(quantized.data(), logits, stream, rows);
             const int values = head.rows * rows;
             softcap<<<(values + threads - 1) / threads, threads, 0, stream>>>(logits, values, limit);

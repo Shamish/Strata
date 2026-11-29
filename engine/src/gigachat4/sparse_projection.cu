@@ -215,14 +215,14 @@ struct SparseAttention::Impl {
     Weight q_a, q_b, kv_a, index_q, index_k, index_norm, index_w, gate_w, out_w;
     HeadMatrix k_b, v_b;
     Buffer keys, index_keys;
-    Buffer quantized{kernels::native_q8_1_bytes(expanded_value_width, prefill_rows)};
-    Buffer qr{q_rank * prefill_rows * sizeof(float)}, q_raw{mla_heads * q_width * prefill_rows * sizeof(float)};
-    Buffer q_nope{mla_heads * ordinary_width * sizeof(__half)}, q{mla_heads * mla_key_width * prefill_rows * sizeof(float)};
-    Buffer kv_raw{mla_key_width * prefill_rows * sizeof(float)}, kv{latent_width * sizeof(float)};
-    Buffer iq_raw{indexer_heads * indexer_width * prefill_rows * sizeof(float)}, iq{indexer_heads * indexer_width * prefill_rows * sizeof(__half)};
-    Buffer ik{indexer_width * prefill_rows * sizeof(float)}, iw{indexer_heads * prefill_rows * sizeof(float)};
-    Buffer attn{mla_heads * latent_width * prefill_rows * sizeof(float)}, attn_half{mla_heads * latent_width * sizeof(__half)};
-    Buffer expanded{expanded_value_width * prefill_rows * sizeof(float)}, gate{expanded_value_width * prefill_rows * sizeof(float)};
+    Buffer quantized{kernels::native_q8_1_bytes(expanded_value_width) * max_prefill_rows};
+    Buffer qr{q_rank * max_prefill_rows * sizeof(float)}, q_raw{mla_heads * q_width * max_prefill_rows * sizeof(float)};
+    Buffer q_nope{mla_heads * ordinary_width * sizeof(__half)}, q{mla_heads * mla_key_width * max_prefill_rows * sizeof(float)};
+    Buffer kv_raw{mla_key_width * max_prefill_rows * sizeof(float)}, kv{latent_width * sizeof(float)};
+    Buffer iq_raw{indexer_heads * indexer_width * max_prefill_rows * sizeof(float)}, iq{indexer_heads * indexer_width * max_prefill_rows * sizeof(__half)};
+    Buffer ik{indexer_width * max_prefill_rows * sizeof(float)}, iw{indexer_heads * max_prefill_rows * sizeof(float)};
+    Buffer attn{mla_heads * latent_width * max_prefill_rows * sizeof(float)}, attn_half{mla_heads * latent_width * sizeof(__half)};
+    Buffer expanded{expanded_value_width * max_prefill_rows * sizeof(float)}, gate{expanded_value_width * max_prefill_rows * sizeof(float)};
 
     Impl(const GgufFile& f, int layer, int cap, cudaStream_t s)
         : prefix(validated_layer(layer)), context(validated_context(cap)), stream(s), blas(s), rope(yarn(f)), eps(epsilon(f)),
@@ -237,11 +237,11 @@ struct SparseAttention::Impl {
           index_keys(static_cast<size_t>(context) * indexer_width * sizeof(__half)) {}
 
     void step(SparseMlaWorkspace& workspace, const float* input, float* output, int rows) {
-        if (rows <= 0 || rows > prefill_rows || rows > context - position)
+        if (rows <= 0 || rows > max_prefill_rows || rows > context - position)
             throw std::runtime_error("Invalid GigaChat4 sparse attention batch or context exhausted");
         const bool uses_index = output && position + rows > indexer_top_k;
         const auto quantize = [&](const float* source, int width) {
-            kernels::native_quantize_q8_1(source, quantized.data(), width, rows, stream);
+            kernels::native_quantize_q8_1_batch(source, quantized.data(), width, rows, stream);
         };
         const auto project = [&](const Weight& weight, const Buffer& destination) {
             weight.project(quantized.data(), destination.floats(), stream, rows);

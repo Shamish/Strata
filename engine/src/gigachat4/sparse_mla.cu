@@ -13,6 +13,7 @@ namespace strata::gigachat4 {
 namespace {
 
 constexpr int threads = 256;
+constexpr int index_query_tile = 8;
 constexpr int keys_per_tile = 128;
 constexpr int max_tiles = (indexer_top_k + keys_per_tile - 1) / keys_per_tile;
 constexpr int tile_stride = latent_width + 2;
@@ -178,7 +179,7 @@ struct SparseMlaWorkspace::Impl {
         if (capacity <= 0 || capacity > 1048576) throw std::runtime_error("Invalid GigaChat4 MLA context");
         if (capacity >= split_threshold) partial.allocate(mla_heads * max_tiles * tile_stride);
         if (capacity <= indexer_top_k) return;
-        dots.allocate(static_cast<size_t>(indexer_heads) * capacity * prefill_rows);
+        dots.allocate(static_cast<size_t>(indexer_heads) * capacity * index_query_tile);
         scores.allocate(capacity);
         sorted_scores.allocate(capacity);
         ids.allocate(capacity);
@@ -217,10 +218,22 @@ struct SparseMlaWorkspace::Impl {
     void attend_batch(const __half* keys, const float* query, const __half* index_keys,
                       const __half* index_query, const float* index_weights, float* output,
                       int past, int rows, float scale) {
-        if (past < 0 || rows <= 0 || rows > prefill_rows || rows > capacity - past ||
+        if (past < 0 || rows <= 0 || rows > max_prefill_rows || rows > capacity - past ||
             !std::isfinite(scale) || scale <= 0.0f) {
             throw std::runtime_error("Invalid GigaChat4 MLA batch");
         }
+        for (int offset = 0; offset < rows; offset += index_query_tile) {
+            const int count = std::min(index_query_tile, rows - offset);
+            attend_tile(keys, query + offset * mla_heads * mla_key_width, index_keys,
+                        index_query + offset * indexer_heads * indexer_width,
+                        index_weights + offset * indexer_heads, output + offset * mla_heads * latent_width,
+                        past + offset, count, scale);
+        }
+    }
+
+    void attend_tile(const __half* keys, const float* query, const __half* index_keys,
+                     const __half* index_query, const float* index_weights, float* output,
+                     int past, int rows, float scale) {
         const int count = past + rows;
         const int first_sparse = std::clamp(indexer_top_k - past, 0, rows);
         if (first_sparse < rows) {

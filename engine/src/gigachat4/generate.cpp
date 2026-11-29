@@ -4,6 +4,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -78,6 +79,10 @@ int main(int argc, char** argv) {
         const auto context = number(argv[2]);
         const bool oracle = std::string_view(argv[3]) == "--oracle";
         const bool mtp = argc == 6;
+        const char* setting = std::getenv("STRATA_GIGACHAT_PREFILL_ROWS");
+        const int batch = setting ? number(setting) : strata::gigachat4::default_prefill_rows;
+        if (batch < 1 || batch > strata::gigachat4::max_prefill_rows)
+            throw std::runtime_error("STRATA_GIGACHAT_PREFILL_ROWS is out of range");
         if (oracle && mtp) throw std::runtime_error("Use the separate MTP oracle check for draft logits");
         const auto prompt = oracle ? std::vector<int>{345, 1219, 72, 922} : token_file(argv[3]);
         const auto new_tokens = oracle ? 0 : number(argv[4]);
@@ -87,12 +92,12 @@ int main(int argc, char** argv) {
         Stream stream;
         std::vector<float> logits(layout.vocabulary);
         const auto start = Clock::now();
-        strata::gigachat4::CudaSession session(f, context, stream.handle, mtp);
+        strata::gigachat4::CudaSession session(f, context, stream.handle, mtp, batch);
         check(cudaStreamSynchronize(stream.handle));
         size_t free_bytes, total_bytes;
         check(cudaMemGetInfo(&free_bytes, &total_bytes));
         std::cerr << "ready seconds=" << std::chrono::duration<double>(Clock::now() - start).count()
-                  << " free_MiB=" << free_bytes / (1024 * 1024) << std::endl;
+                  << " free_MiB=" << free_bytes / (1024 * 1024) << " prefill_rows=" << batch << std::endl;
         if (oracle) {
             for (size_t i = 0; i < prompt.size(); ++i) {
                 session.decode(prompt[i]);

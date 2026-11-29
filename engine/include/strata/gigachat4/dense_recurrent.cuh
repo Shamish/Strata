@@ -8,7 +8,8 @@ namespace strata { class GgufFile; }
 namespace strata::gigachat4 {
 
 inline constexpr int hidden_width = 2560;
-inline constexpr int prefill_rows = 8;
+inline constexpr int max_prefill_rows = 128;
+inline constexpr int default_prefill_rows = 128;
 inline constexpr int max_mtp_drafts = 3;
 
 // Recurrent attention with persistent convolution and DeltaNet state.

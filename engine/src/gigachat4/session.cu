@@ -57,7 +57,7 @@ __global__ void best_final(const BestToken* blocks, int n, int32_t* token) {
 
 __global__ void write_candidate(int32_t* dst, int first) { *dst = first; }
 
-struct TokenChunk { int32_t ids[prefill_rows]; };
+struct TokenChunk { int32_t ids[max_prefill_rows]; };
 
 __global__ void write_tokens(int32_t* output, TokenChunk input, int rows) {
     if (threadIdx.x < rows) output[threadIdx.x] = input.ids[threadIdx.x];
@@ -116,7 +116,7 @@ constexpr int speculative_rows = max_mtp_drafts + 1;
 
 struct MtpState {
     MtpDraft draft;
-    Buffer previous{(prefill_rows + 1) * hidden_width * sizeof(float)};
+    Buffer previous{(max_prefill_rows + 1) * hidden_width * sizeof(float)};
     Buffer draft_hidden{hidden_width * sizeof(float)};
     Buffer draft_logits;
     Buffer candidates{2 * speculative_rows * sizeof(int32_t)};
@@ -131,7 +131,7 @@ struct MtpState {
 
 struct CudaSession::Impl {
     ModelLayout layout;
-    int capacity, position = 0;
+    int capacity, prefill_batch, position = 0;
     cudaStream_t stream;
     float eps, limit;
     SparseMlaWorkspace workspace;
@@ -140,21 +140,22 @@ struct CudaSession::Impl {
     Norm output_norm;
     Weight embedding;
     std::unique_ptr<Weight> output;
-    Buffer token{prefill_rows * sizeof(int32_t)}, row{prefill_rows * hidden_width * sizeof(float)},
-        a{prefill_rows * hidden_width * sizeof(float)}, b{prefill_rows * hidden_width * sizeof(float)};
+    Buffer token{max_prefill_rows * sizeof(int32_t)}, row{max_prefill_rows * hidden_width * sizeof(float)},
+        a{max_prefill_rows * hidden_width * sizeof(float)}, b{max_prefill_rows * hidden_width * sizeof(float)};
     Buffer quantized;
     std::unique_ptr<MtpState> mtp;
     Buffer logits, winners, selected;
     bool logits_available = false;
 
-    Impl(const GgufFile& f, int ctx, cudaStream_t s, bool enable_mtp)
-        : layout(load_layout(f)), capacity(ctx), stream(s), eps(detail::epsilon(f)), limit(read_logit_limit(f)),
+    Impl(const GgufFile& f, int ctx, cudaStream_t s, bool enable_mtp, int batch)
+        : layout(load_layout(f)), capacity(ctx), prefill_batch(batch), stream(s), eps(detail::epsilon(f)), limit(read_logit_limit(f)),
           workspace(ctx, s), first(f, s), output_norm(f, "output_norm"), embedding(f, "token_embd.weight"),
           quantized(kernels::native_q8_1_bytes(hidden_width, enable_mtp ? speculative_rows : 1)),
           logits(layout.vocabulary * (enable_mtp ? speculative_rows : 1) * sizeof(float)),
           winners(((layout.vocabulary + threads - 1) / threads) * (enable_mtp ? speculative_rows : 1) * sizeof(BestToken)),
           selected((enable_mtp ? speculative_rows : 1) * sizeof(int32_t)) {
-        if (!stream) throw std::runtime_error("GigaChat4 requires a non-null CUDA stream");
+        if (!stream || prefill_batch <= 0 || prefill_batch > max_prefill_rows)
+            throw std::runtime_error("Invalid GigaChat4 stream or prefill batch");
         if (!kernels::embed_type_supported(embedding.type))
             throw std::runtime_error("Unsupported GigaChat4 embedding type");
         if (const auto* tensor = f.find("output.weight")) output = std::make_unique<Weight>(f, *tensor);
@@ -174,7 +175,7 @@ struct CudaSession::Impl {
         const int rows = ids.size();
         TokenChunk chunk{};
         std::copy(ids.begin(), ids.end(), chunk.ids);
-        write_tokens<<<1, prefill_rows, 0, stream>>>(token.as<int32_t>(), chunk, rows);
+        write_tokens<<<1, max_prefill_rows, 0, stream>>>(token.as<int32_t>(), chunk, rows);
         check(cudaGetLastError());
         forward_device(token.as<int32_t>(), rows, capture);
     }
@@ -311,15 +312,15 @@ struct CudaSession::Impl {
         for (int id : ids) {
             if (id < 0 || uint64_t(id) >= layout.vocabulary) throw std::runtime_error("GigaChat4 token ID out of range");
         }
-        for (size_t i = 0; i < ids.size(); i += prefill_rows) {
-            const auto count = std::min<size_t>(prefill_rows, ids.size() - i);
+        for (size_t i = 0; i < ids.size(); i += prefill_batch) {
+            const auto count = std::min<size_t>(prefill_batch, ids.size() - i);
             step(ids.subspan(i, count), i + count == ids.size());
         }
     }
 };
 
-CudaSession::CudaSession(const GgufFile& f, int ctx, cudaStream_t s, bool mtp)
-    : impl_(std::make_unique<Impl>(f, ctx, s, mtp)) {}
+CudaSession::CudaSession(const GgufFile& f, int ctx, cudaStream_t s, bool mtp, int batch)
+    : impl_(std::make_unique<Impl>(f, ctx, s, mtp, batch)) {}
 CudaSession::~CudaSession() = default;
 
 void CudaSession::prefill(std::span<const int> tokens) { impl_->prefill(tokens); }

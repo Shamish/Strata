@@ -100,29 +100,48 @@ __global__ void route(const float* logits, const float* bias, int32_t* ids, floa
     }
 }
 
-// Each selected slot contributes one bit. Slots for a given expert are
-// gathered in order, then divided into pairs plus a possible singleton.
-__global__ void pair_experts(const int32_t* ids, int slots, kernels::IndexedExpertPair* pairs, int32_t* pair_count) {
+// Each selected slot contributes one bit. A scan compacts groups of up to
+// four slots for each expert. Scatter destinations retain their original order.
+constexpr int mask_words = (selected * max_prefill_rows + 63) / 64;
+__global__ void group_experts(const int32_t* ids, int slots, kernels::IndexedExpertGroup* groups, int32_t* group_count) {
     using Scan = cub::BlockScan<int, threads>;
     __shared__ Scan::TempStorage scan;
-    __shared__ unsigned long long by_expert[expert_count];
+    __shared__ unsigned long long by_expert[expert_count][mask_words];
     const int lane = threadIdx.x;
-    if (lane < expert_count) by_expert[lane] = 0;
+    if (lane < expert_count) {
+        for (int i = 0; i < mask_words; ++i) by_expert[lane][i] = 0;
+    }
     __syncthreads();
-    if (lane < slots) atomicOr(&by_expert[ids[lane]], 1ull << lane);
+    for (int slot = lane; slot < slots; slot += threads) {
+        atomicOr(&by_expert[ids[slot]][slot / 64], 1ull << (slot % 64));
+    }
     __syncthreads();
-    auto mask = lane < expert_count ? by_expert[lane] : 0ull;
-    const int n = (__popcll(mask) + 1) / 2;
+
+    const int words = (slots + 63) / 64;
+    unsigned long long masks[mask_words]{};
+    int occurrences = 0;
+    if (lane < expert_count) {
+        for (int i = 0; i < words; ++i) {
+            masks[i] = by_expert[lane][i];
+            occurrences += __popcll(masks[i]);
+        }
+    }
+    constexpr int members = kernels::expert_group_slots;
+    const int n = (occurrences + members - 1) / members;
     int offset, total;
     Scan(scan).ExclusiveSum(n, offset, total);
-    if (lane == 0) *pair_count = total;
+    if (lane == 0) *group_count = total;
 
-    for (int pair = 0; pair < n; ++pair) {
-        const int first = __ffsll(mask) - 1;
-        mask &= mask - 1;
-        const int second = __ffsll(mask) - 1;
-        if (mask) mask &= mask - 1;
-        pairs[offset + pair] = {lane, first, second};
+    int word = 0;
+    for (int j = 0; j < n; ++j) {
+        kernels::IndexedExpertGroup group;
+        group.expert = lane;
+        for (int i = 0; i < members; ++i) {
+            while (word < words && !masks[word]) ++word;
+            group.slots[i] = word < words ? word * 64 + __ffsll(masks[word]) - 1 : -1;
+            if (word < words) masks[word] &= masks[word] - 1;
+        }
+        groups[offset + j] = group;
     }
 }
 
@@ -135,14 +154,13 @@ struct MoeFeedForward::Impl {
     float expert_clamp, shared_clamp, weight_scale;
     Weight router, bias, gate, up, down, shared_gate, shared_up, shared_down;
 
-    Buffer quantized{prefill_rows * std::max(kernels::native_q8_1_bytes(embedding),
+    Buffer quantized{max_prefill_rows * std::max(kernels::native_q8_1_bytes(embedding),
                                               kernels::native_q8_1_bytes(expert_width, selected))};
-    static_assert(selected * prefill_rows <= 64);
-    Buffer pairs{selected * prefill_rows * sizeof(kernels::IndexedExpertPair)}, pair_count{sizeof(int32_t)};
-    Buffer logits{expert_count * prefill_rows * sizeof(float)}, ids{selected * prefill_rows * sizeof(int32_t)}, weights{selected * prefill_rows * sizeof(float)};
-    Buffer routed_gate{expert_width * selected * prefill_rows * sizeof(float)}, routed_up{expert_width * selected * prefill_rows * sizeof(float)};
-    Buffer routed_down{embedding * selected * prefill_rows * sizeof(float)};
-    Buffer shared_a{expert_width * prefill_rows * sizeof(float)}, shared_b{expert_width * prefill_rows * sizeof(float)}, shared_out{embedding * prefill_rows * sizeof(float)};
+    Buffer groups{selected * max_prefill_rows * sizeof(kernels::IndexedExpertGroup)}, group_count{sizeof(int32_t)};
+    Buffer logits{expert_count * max_prefill_rows * sizeof(float)}, ids{selected * max_prefill_rows * sizeof(int32_t)}, weights{selected * max_prefill_rows * sizeof(float)};
+    Buffer routed_gate{expert_width * selected * max_prefill_rows * sizeof(float)}, routed_up{expert_width * selected * max_prefill_rows * sizeof(float)};
+    Buffer routed_down{embedding * selected * max_prefill_rows * sizeof(float)};
+    Buffer shared_a{expert_width * max_prefill_rows * sizeof(float)}, shared_b{expert_width * max_prefill_rows * sizeof(float)}, shared_out{embedding * max_prefill_rows * sizeof(float)};
 
     Impl(const GgufFile& f, int layer, cudaStream_t s)
         : prefix(prefix_for(layer)), stream(s), blas(s),
@@ -157,10 +175,10 @@ struct MoeFeedForward::Impl {
             throw std::runtime_error("Unsupported GigaChat4 MoE tensor quantization");
     }
 
-    void project_routed(const Weight& weight, Buffer& output, int slots, int slots_per_input, bool paired) {
-        if (paired) {
-            kernels::native_mmvq_q4_q6_paired(weight.type, weight.storage.data(), quantized.data(), output.floats(),
-                pairs.as<kernels::IndexedExpertPair>(), pair_count.as<int32_t>(), weight.width, weight.rows,
+    void project_routed(const Weight& weight, Buffer& output, int slots, int slots_per_input, bool grouped) {
+        if (grouped) {
+            kernels::native_mmvq_q4_q6_grouped(weight.type, weight.storage.data(), quantized.data(), output.floats(),
+                groups.as<kernels::IndexedExpertGroup>(), group_count.as<int32_t>(), weight.width, weight.rows,
                 slots, slots_per_input, stream);
         } else {
             kernels::native_mmvq_q4_q6_indexed(weight.type, weight.storage.data(), quantized.data(), output.floats(),
@@ -169,7 +187,7 @@ struct MoeFeedForward::Impl {
     }
 
     void step(const float* input, float* output, int rows) {
-        if (rows <= 0 || rows > prefill_rows) throw std::runtime_error("Invalid GigaChat4 MoE batch");
+        if (rows <= 0 || rows > max_prefill_rows) throw std::runtime_error("Invalid GigaChat4 MoE batch");
         constexpr float alpha = 1.0f, beta = 0.0f;
         // Use the decode accumulator for routing. Small score differences can change the selected experts.
         for (int row = 0; row < rows; ++row) {
@@ -181,16 +199,16 @@ struct MoeFeedForward::Impl {
                                             weights.floats(), weight_scale);
         check(cudaGetLastError());
 
-        kernels::native_quantize_q8_1(input, quantized.data(), embedding, rows, stream);
+        kernels::native_quantize_q8_1_batch(input, quantized.data(), embedding, rows, stream);
         const int slots = selected * rows;
-        const bool paired = rows > max_mtp_drafts + 1 && gate.type == 12 && up.type == 12;
-        if (paired) {
-            pair_experts<<<1, threads, 0, stream>>>(ids.as<int32_t>(), slots,
-                pairs.as<kernels::IndexedExpertPair>(), pair_count.as<int32_t>());
+        const bool grouped = rows > max_mtp_drafts + 1 && gate.type == 12 && up.type == 12;
+        if (grouped) {
+            group_experts<<<1, threads, 0, stream>>>(ids.as<int32_t>(), slots,
+                groups.as<kernels::IndexedExpertGroup>(), group_count.as<int32_t>());
             check(cudaGetLastError());
         }
-        project_routed(gate, routed_gate, slots, selected, paired);
-        project_routed(up, routed_up, slots, selected, paired);
+        project_routed(gate, routed_gate, slots, selected, grouped);
+        project_routed(up, routed_up, slots, selected, grouped);
         shared_gate.project(quantized.data(), shared_a.floats(), stream, rows);
         shared_up.project(quantized.data(), shared_b.floats(), stream, rows);
 
@@ -199,13 +217,13 @@ struct MoeFeedForward::Impl {
             routed_gate.floats(), routed_up.floats(), expert_clamp, routed_values);
         check(cudaGetLastError());
         kernels::native_quantize_q8_1_batch(routed_gate.floats(), quantized.data(), expert_width, slots, stream);
-        project_routed(down, routed_down, slots, 1, paired);
+        project_routed(down, routed_down, slots, 1, grouped);
 
         const int shared_values = expert_width * rows;
         detail::clamped_swiglu<<<shared_values / threads, threads, 0, stream>>>(
             shared_a.floats(), shared_b.floats(), shared_clamp, shared_values);
         check(cudaGetLastError());
-        kernels::native_quantize_q8_1(shared_a.floats(), quantized.data(), expert_width, rows, stream);
+        kernels::native_quantize_q8_1_batch(shared_a.floats(), quantized.data(), expert_width, rows, stream);
         shared_down.project(quantized.data(), shared_out.floats(), stream, rows);
 
         kernels::native_moe_combine_multi(routed_down.floats(), weights.floats(), shared_out.floats(),

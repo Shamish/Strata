@@ -56,13 +56,20 @@ struct Weight {
     }
     Weight(const GgufFile& f, const std::string& name) : Weight(f, tensor(f, name)) {}
     void project(const void* quants, float* output, cudaStream_t stream, int columns = 1) const {
-        kernels::native_mmvq(type, storage.data(), quants, output, width, rows, columns, stream);
+        constexpr int projection_rows = 8;
+        const auto* input = static_cast<const uint8_t*>(quants);
+        const auto row_bytes = kernels::native_q8_1_bytes(width);
+        for (int offset = 0; offset < columns; offset += projection_rows) {
+            const int count = std::min(projection_rows, columns - offset);
+            kernels::native_mmvq(type, storage.data(), input + offset * row_bytes,
+                                 output + static_cast<size_t>(offset) * rows, width, rows, count, stream);
+        }
     }
 };
 
 struct Norm {
     Weight scale, up, down;
-    Buffer scratch{prefill_rows * gated_norm_scratch_floats_per_row * sizeof(float)};
+    Buffer scratch{max_prefill_rows * gated_norm_scratch_floats_per_row * sizeof(float)};
     Norm(const GgufFile& f, const std::string& stem)
         : scale(f, stem + ".weight"), up(f, stem + "_gate_up.weight"), down(f, stem + "_gate_down.weight") {}
 
@@ -100,13 +107,13 @@ public:
           down_(f, prefix_ + "ffn_down.weight") {}
 
     void step(const float* input, float* output, int rows) {
-        kernels::native_quantize_q8_1(input, quantized_.data(), hidden_width, rows, stream_);
+        kernels::native_quantize_q8_1_batch(input, quantized_.data(), hidden_width, rows, stream_);
         gate_.project(quantized_.data(), a_.floats(), stream_, rows);
         up_.project(quantized_.data(), b_.floats(), stream_, rows);
         clamped_swiglu<<<ffn_width * rows / threads, threads, 0, stream_>>>(
             a_.floats(), b_.floats(), clamp_, ffn_width * rows);
         check(cudaGetLastError());
-        kernels::native_quantize_q8_1(a_.floats(), quantized_.data(), ffn_width, rows, stream_);
+        kernels::native_quantize_q8_1_batch(a_.floats(), quantized_.data(), ffn_width, rows, stream_);
         down_.project(quantized_.data(), output, stream_, rows);
     }
 
@@ -127,8 +134,8 @@ private:
     float clamp_;
     std::string prefix_;
     Weight gate_, up_, down_;
-    Buffer quantized_{kernels::native_q8_1_bytes(ffn_width, prefill_rows)};
-    Buffer a_{ffn_width * prefill_rows * sizeof(float)}, b_{ffn_width * prefill_rows * sizeof(float)};
+    Buffer quantized_{kernels::native_q8_1_bytes(ffn_width) * max_prefill_rows};
+    Buffer a_{ffn_width * max_prefill_rows * sizeof(float)}, b_{ffn_width * max_prefill_rows * sizeof(float)};
 };
 
 }  // namespace strata::gigachat4::detail

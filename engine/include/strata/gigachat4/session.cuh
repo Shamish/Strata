@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/gigachat4/dense_recurrent.cuh"
+
 #include <cuda_runtime_api.h>
 #include <array>
 #include <memory>
@@ -20,7 +22,7 @@ struct SpeculativeBatch {
 // must outlive the session. prefill() and decode() preserve recurrent and KV state.
 class CudaSession {
 public:
-    CudaSession(const GgufFile& file, int context, cudaStream_t stream, bool mtp = false);
+    CudaSession(const GgufFile& file, int context, cudaStream_t stream, bool mtp = false, int batch = default_prefill_rows);
     ~CudaSession();
 
     void prefill(std::span<const int> tokens);
