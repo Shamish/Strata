@@ -4,6 +4,10 @@
 #include "strata/gigachat4/recurrent.cuh"
 #include "strata/kernels/native_mmvq.hpp"
 
+#include <algorithm>
+#include <cstdlib>
+#include <string_view>
+
 namespace strata::gigachat4 {
 namespace {
 
@@ -20,6 +24,14 @@ constexpr int value_width = head_width * value_heads;
 constexpr int key_width = head_width * key_heads;
 constexpr int channels = 2 * key_width + value_width;
 constexpr int threads = 256;
+
+bool batched_recurrence_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_GIGACHAT_BATCH_RECURRENCE");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
 
 __global__ void prepare_decay(float* alpha, float* beta, const float* dt, const float* ssm_a) {
     const int head = threadIdx.x;
@@ -40,7 +52,8 @@ struct RecurrentAttention::Impl {
     Buffer quantized{kernels::native_q8_1_bytes(value_width) * max_prefill_rows};
     Buffer qkv{channels * max_prefill_rows * sizeof(float)}, z{value_width * max_prefill_rows * sizeof(float)};
     Buffer alpha{value_heads * max_prefill_rows * sizeof(float)}, beta{value_heads * max_prefill_rows * sizeof(float)};
-    Buffer conv{channels * sizeof(float)}, step_output{value_width * max_prefill_rows * sizeof(float)};
+    Buffer conv{channels * sizeof(float) * (batched_recurrence_enabled() ? recurrent_batch_rows : 1)};
+    Buffer step_output{value_width * max_prefill_rows * sizeof(float)};
     static constexpr size_t history_floats = channels * 3;
     static constexpr size_t state_floats = head_width * head_width * value_heads;
     static constexpr size_t checkpoint_stride = history_floats + state_floats;
@@ -85,7 +98,18 @@ struct RecurrentAttention::Impl {
         project(beta_w, beta);
         prepare_decay<<<rows, value_heads, 0, stream>>>(alpha.floats(), beta.floats(), dt.storage.floats(), a.storage.floats());
         check(cudaGetLastError());
-        for (int t = 0; t < rows; ++t) {
+        const int batch_limit = !capture && batched_recurrence_enabled() ? recurrent_batch_rows : 1;
+        for (int t = 0; t < rows;) {
+            const int batch = std::min(rows - t, batch_limit);
+            if (batch > 1) {
+                check(recurrent_batch_cuda(history.floats(), state.floats(), qkv.floats() + t * channels,
+                                           conv_w.storage.floats(), conv.floats(), alpha.floats() + t * value_heads,
+                                           beta.floats() + t * value_heads, z.floats() + t * value_width,
+                                           gamma.storage.floats(), step_output.floats() + t * value_width,
+                                           eps, batch, stream));
+                t += batch;
+                continue;
+            }
             auto* checkpoint = t < captured ? checkpoints->floats() + t * checkpoint_stride : nullptr;
             check(recurrent_conv_cuda(history.floats(), qkv.floats() + t * channels, conv_w.storage.floats(),
                                       conv.floats(), stream, checkpoint));
@@ -95,6 +119,7 @@ struct RecurrentAttention::Impl {
                                       z.floats() + t * value_width, gamma.storage.floats(),
                                       step_output.floats() + t * value_width, eps, stream,
                                       checkpoint ? checkpoint + history_floats : nullptr));
+            ++t;
         }
         kernels::native_quantize_q8_1_batch(step_output.floats(), quantized.data(), value_width, rows, stream);
         attn_out.project(quantized.data(), output, stream, rows);

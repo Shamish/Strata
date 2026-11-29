@@ -165,6 +165,63 @@ void compare_recurrence(const strata::GgufFile& file) {
     std::printf("DeltaNet: 4 tokens, 16 key heads, 32 value heads, max absolute output error %.3g\n", maximum);
 }
 
+void compare_batched_recurrence(const strata::GgufFile& file) {
+    using namespace strata::gigachat4;
+    constexpr int width = 128;
+    constexpr int key_width = 16 * width;
+    constexpr int heads = 32;
+    constexpr int value_width = heads * width;
+    constexpr int channels = 2 * key_width + value_width;
+    constexpr int rows = 2 + recurrent_batch_rows + 5;
+    constexpr float eps = 1e-6f;
+    const auto wave = [](size_t size, float scale, double frequency) {
+        std::vector<float> values(size);
+        for (size_t i = 0; i < size; ++i) values[i] = scale * std::sin(i * frequency);
+        return values;
+    };
+
+    const auto history = wave(3 * channels, 0.1f, 0.011);
+    const auto state = wave(width * value_width, 0.01f, 0.017);
+    const auto rms_weight = read(file, "blk.0.ssm_norm.weight", width);
+    const auto weights = read(file, "blk.0.ssm_conv1d.weight", 4 * channels);
+    const std::vector<float> empty_conv(rows * channels), empty_output(rows * value_width);
+    const DeviceFloats qkv(wave(rows * channels, 0.5f, 0.007));
+    const DeviceFloats z(wave(rows * value_width, 0.8f, 0.013));
+    const DeviceFloats gate(std::vector<float>(rows * heads, -0.08f)), beta(std::vector<float>(rows * heads, 0.69f));
+    const DeviceFloats dw(weights), rms(rms_weight);
+    const DeviceFloats ref_history(history), ref_state(state), ref_conv(empty_conv), ref_out(empty_output);
+    const DeviceFloats batch_history(history), batch_state(state), batch_conv(empty_conv), batch_out(empty_output);
+
+    for (int i = 0; i < rows; ++i) {
+        float* conv = ref_conv.data + i * channels;
+        check(recurrent_conv_cuda(ref_history.data, qkv.data + i * channels, dw.data, conv, nullptr));
+        check(recurrent_step_cuda(ref_state.data, conv, conv + key_width, conv + 2 * key_width,
+                                  gate.data + i * heads, beta.data + i * heads, z.data + i * value_width,
+                                  rms.data, ref_out.data + i * value_width, eps, nullptr));
+    }
+    int offset = 0;
+    for (int count : {2, recurrent_batch_rows, 5}) {
+        check(recurrent_batch_cuda(batch_history.data, batch_state.data, qkv.data + offset * channels, dw.data,
+                                   batch_conv.data + offset * channels, gate.data + offset * heads,
+                                   beta.data + offset * heads, z.data + offset * value_width,
+                                   rms.data, batch_out.data + offset * value_width, eps, count, nullptr));
+        offset += count;
+    }
+
+    const auto identical = [](const char* name, const DeviceFloats& expected, const DeviceFloats& actual, size_t count) {
+        std::vector<float> reference(count), output(count);
+        const size_t bytes = count * sizeof(float);
+        check(cudaMemcpy(reference.data(), expected.data, bytes, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(output.data(), actual.data, bytes, cudaMemcpyDeviceToHost));
+        if (std::memcmp(reference.data(), output.data(), bytes) != 0) throw std::runtime_error(name);
+    };
+    identical("batched convolution mismatch", ref_conv, batch_conv, empty_conv.size());
+    identical("batched convolution history mismatch", ref_history, batch_history, history.size());
+    identical("batched recurrence output mismatch", ref_out, batch_out, empty_output.size());
+    identical("batched recurrence state mismatch", ref_state, batch_state, state.size());
+    std::printf("batched GigaChat4 GDN bit-exact over %d rows (2 + %d + 5)\n", rows, recurrent_batch_rows);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -179,6 +236,7 @@ int main(int argc, char** argv) {
         compare(file, "blk.3.attn_q_a_norm", 1536);
         compare(file, "blk.0.attn_norm", 2560);
         compare_recurrence(file);
+        compare_batched_recurrence(file);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
