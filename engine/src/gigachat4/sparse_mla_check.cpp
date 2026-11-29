@@ -18,13 +18,11 @@ void check(cudaError_t error) {
 template <class T>
 struct Device {
     T* data = nullptr;
-    explicit Device(const std::vector<T>& host) {
-        check(cudaMalloc(reinterpret_cast<void**>(&data), host.size() * sizeof(T)));
-        const auto error = cudaMemcpy(data, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice);
-        if (error != cudaSuccess) {
-            cudaFree(data);
-            check(error);
-        }
+    explicit Device(size_t count) {
+        check(cudaMalloc(reinterpret_cast<void**>(&data), count * sizeof(T)));
+    }
+    Device(const std::vector<T>& host, cudaStream_t stream) : Device(host.size()) {
+        check(cudaMemcpyAsync(data, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
     }
     ~Device() { cudaFree(data); }
     Device(const Device&) = delete;
@@ -79,10 +77,10 @@ void verify(int count) {
 
     Stream stream;
     SparseMlaWorkspace workspace(count, stream.handle);
-    Device d_keys(keys), d_i_keys(index_keys), d_i_query(index_query);
-    Device d_query(query), d_i_weights(index_weights);
+    Device d_keys(keys, stream.handle), d_i_keys(index_keys, stream.handle), d_i_query(index_query, stream.handle);
+    Device d_query(query, stream.handle), d_i_weights(index_weights, stream.handle);
     std::vector<float> result(mla_heads * latent_width);
-    Device d_output(result);
+    Device<float> d_output(result.size());
     workspace.attend(d_keys.data, d_query.data, d_i_keys.data, d_i_query.data, d_i_weights.data,
                      d_output.data, count, scale);
     check(cudaMemcpyAsync(result.data(), d_output.data, result.size() * sizeof(float),
@@ -142,10 +140,10 @@ void verify_causal_batch() {
 
     Stream stream;
     SparseMlaWorkspace workspace(count, stream.handle);
-    Device d_keys(keys), d_ik(index_keys), d_iq(index_query);
-    Device d_query(query), d_iw(index_weights);
+    Device d_keys(keys, stream.handle), d_ik(index_keys, stream.handle), d_iq(index_query, stream.handle);
+    Device d_query(query, stream.handle), d_iw(index_weights, stream.handle);
     std::vector<float> batch(rows * out_stride), independent(batch.size());
-    Device d_batch(batch), d_independent(independent);
+    Device<float> d_batch(batch.size()), d_independent(independent.size());
     workspace.attend_batch(d_keys.data, d_query.data, d_ik.data, d_iq.data, d_iw.data,
                            d_batch.data, past, rows, scale);
     for (int t = 0; t < rows; ++t) {
