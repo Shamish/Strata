@@ -1136,6 +1136,48 @@ struct Q6KTraits {
         return q6_q8_dot_sc(r.vl, r.vh, u, r.sc0, r.sc1, r.d, d8);
     }
 };
+#if !defined(__HIPCC__)
+template<class Traits, int KBlocks>
+__global__ void paired_mmvq_warp(const typename Traits::Block* __restrict__ weights,
+                                 const Q81Block* __restrict__ inputs, float* __restrict__ output,
+                                 const IndexedExpertPair* __restrict__ pairs,
+                                 const int32_t* __restrict__ pair_count, int n_out, int slots_per_input) {
+    if (blockIdx.y >= *pair_count) return;
+    constexpr int blocks_per_warp = WARP / Traits::T;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n_out) return;
+    const auto pair = pairs[blockIdx.y];
+    const int lane = threadIdx.x;
+    const int kqs = Traits::kqs(lane);
+    const auto* w = weights + (static_cast<size_t>(pair.expert) * n_out + row) * KBlocks;
+    const auto* x0 = inputs + (pair.first / slots_per_input) * KBlocks * Traits::KBY;
+    const auto* x1 = pair.second >= 0 ? inputs + (pair.second / slots_per_input) * KBlocks * Traits::KBY : nullptr;
+    float sum0 = 0.0f, sum1 = 0.0f;
+
+#pragma unroll
+    for (int virtual_warp = 0; virtual_warp < WARPS; ++virtual_warp) {
+        float partial0 = 0.0f, partial1 = 0.0f;
+#pragma unroll
+        for (int k = virtual_warp * blocks_per_warp; k < KBlocks; k += Traits::BPI) {
+            const int block = k + lane / Traits::T;
+            if (block < KBlocks) {
+                const auto fragment = Traits::load(w + block, kqs);
+                partial0 += Traits::apply(fragment, x0 + block * Traits::KBY, kqs);
+                if (x1) partial1 += Traits::apply(fragment, x1 + block * Traits::KBY, kqs);
+            }
+        }
+        sum0 = virtual_warp == 0 ? partial0 : sum0 + partial0;
+        if (x1) sum1 = virtual_warp == 0 ? partial1 : sum1 + partial1;
+    }
+    sum0 = warp_sum(sum0);
+    if (x1) sum1 = warp_sum(sum1);
+    if (lane == 0) {
+        output[static_cast<size_t>(pair.first) * n_out + row] = sum0;
+        if (x1) output[static_cast<size_t>(pair.second) * n_out + row] = sum1;
+    }
+}
+#endif
+
 struct IQ4XSTraits {
     using Block = IQ4XSBlock;
     [[maybe_unused]] static constexpr int TYPE = 23;   // ggml type
@@ -3697,6 +3739,37 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 #if !defined(__HIPCC__)
+void native_mmvq_q4_q6_paired(int type, const void* weights, const void* x_q8_1, float* output,
+                              const IndexedExpertPair* pairs, const int32_t* pair_count,
+                              int n_in, int n_out, int slots, int slots_per_input, void* stream) {
+    if (n_out <= 0 || slots <= 0 || slots > 65535 || slots_per_input <= 0 || slots % slots_per_input != 0)
+        throw std::invalid_argument("Invalid paired MMVQ dimensions");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(output);
+    validate_pointer(pairs);
+    validate_pointer(pair_count);
+    validate_stream(stream);
+    constexpr int rows = 8;
+    const dim3 threads(WARP, rows);
+    const dim3 grid((unsigned(n_out) + rows - 1) / rows, slots);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (type == 12 && n_in == 2560) {
+        paired_mmvq_warp<Q4KTraits, 10><<<grid, threads, 0, s>>>(
+            static_cast<const Q4KBlock*>(weights), x, output, pairs, pair_count, n_out, slots_per_input);
+    } else if (type == 12 && n_in == 768) {
+        paired_mmvq_warp<Q4KTraits, 3><<<grid, threads, 0, s>>>(
+            static_cast<const Q4KBlock*>(weights), x, output, pairs, pair_count, n_out, slots_per_input);
+    } else if (type == 14 && n_in == 768) {
+        paired_mmvq_warp<Q6KTraits, 3><<<grid, threads, 0, s>>>(
+            static_cast<const Q6KBlock*>(weights), x, output, pairs, pair_count, n_out, slots_per_input);
+    } else {
+        throw std::invalid_argument("Unsupported paired MMVQ shape or type");
+    }
+    launch_check();
+}
+
 void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1, float* y,
                                const int32_t* ids, int n_in, int n_out, int slots,
                                int slots_per_input, void* stream) {

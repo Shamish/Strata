@@ -103,8 +103,20 @@ int main(int argc, char** argv) {
             }
         } else {
             const auto prefill_start = Clock::now();
-            session.prefill(prompt);
-            int token = session.greedy_token();
+            constexpr size_t progress_interval = 8192;
+            const size_t chunk_size = prompt.size() >= 32768 ? progress_interval : prompt.size();
+            int token = 0;
+            const std::span<const int> input(prompt);
+            for (size_t offset = 0; offset < input.size(); offset += chunk_size) {
+                const size_t count = std::min(chunk_size, input.size() - offset);
+                session.prefill(input.subspan(offset, count));
+                token = session.greedy_token();
+                if (chunk_size < input.size()) {
+                    const auto elapsed = std::chrono::duration<double>(Clock::now() - prefill_start).count();
+                    std::cerr << "prefill_progress=" << offset + count << '/' << input.size()
+                              << " seconds=" << elapsed << std::endl;
+                }
+            }
             const auto prefill_end = Clock::now();
             std::vector<int> output;
             int draft_proposed = 0, draft_accepted = 0;

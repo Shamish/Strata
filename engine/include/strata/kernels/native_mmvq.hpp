@@ -164,6 +164,16 @@ void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1
                                const int32_t* ids, int n_in, int n_out, int slots,
                                int slots_per_input, void* stream);
 
+struct IndexedExpertPair {
+    int32_t expert, first, second;
+};
+
+// CUDA only. Each pair shares a weight row while writing its original slots.
+// second == -1 represents a singleton. Pair metadata resides on the device.
+void native_mmvq_q4_q6_paired(int type, const void* weights, const void* x_q8_1, float* output,
+                              const IndexedExpertPair* pairs, const int32_t* pair_count,
+                              int n_in, int n_out, int slots, int slots_per_input, void* stream);
+
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / shape / input, in ONE launch,
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
