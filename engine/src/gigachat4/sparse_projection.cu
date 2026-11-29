@@ -12,6 +12,7 @@ namespace {
 
 using detail::Buffer;
 using detail::Norm;
+using detail::Projection;
 using detail::Weight;
 using detail::check;
 using detail::epsilon;
@@ -212,7 +213,9 @@ struct SparseAttention::Impl {
     RopeParameters rope;
     float eps;
     Norm q_norm, kv_norm;
-    Weight q_a, q_b, kv_a, index_q, index_k, index_norm, index_w, gate_w, out_w;
+    Projection q_a, q_b, kv_a, index_q, index_k;
+    Weight index_norm;
+    Projection index_w, gate_w, out_w;
     HeadMatrix k_b, v_b;
     Buffer keys, index_keys;
     Buffer quantized{kernels::native_q8_1_bytes(expanded_value_width) * max_prefill_rows};

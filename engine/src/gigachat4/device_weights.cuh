@@ -67,6 +67,18 @@ struct Weight {
     }
 };
 
+inline const TensorInfo& require_mmvq_projection(const TensorInfo& t) {
+    if (!kernels::native_mmvq_supported(t.type)) {
+        throw std::runtime_error("Unsupported GigaChat4 projection type " + std::to_string(t.type) + " for " + t.name);
+    }
+    return t;
+}
+
+struct Projection : Weight {
+    Projection(const GgufFile& f, const std::string& name)
+        : Weight(f, require_mmvq_projection(tensor(f, name))) {}
+};
+
 struct Norm {
     Weight scale, up, down;
     Buffer scratch{max_prefill_rows * gated_norm_scratch_floats_per_row * sizeof(float)};
