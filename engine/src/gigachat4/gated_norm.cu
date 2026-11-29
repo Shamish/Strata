@@ -5,65 +5,93 @@ namespace {
 
 constexpr int threads = 256;
 constexpr int gate_rank = 16;
+constexpr int warp_size = 32;
+constexpr int components = 4;
+constexpr int cols_per_block = threads / components;
 
-__global__ void gated_norm(const float* input, const float* scale, const float* up,
-                           const float* down, float* output, int width, float epsilon) {
-    extern __shared__ float normalized[];
-    __shared__ float reduction[threads];
+__device__ float warp_sum(float x) {
+    for (int stride = warp_size / 2; stride > 0; stride /= 2) {
+        x += __shfl_down_sync(0xffffffff, x, stride);
+    }
+    return x;
+}
+
+// Moving the row's RMS multiplier across the linear up projection lets each
+// rank use its own SM. Rank zero also computes the shared RMS multiplier.
+__global__ void rms_and_up(const float* input, const float* scale, const float* up,
+                           float* scratch, int width, float epsilon) {
+    __shared__ float up_sums[threads / warp_size], rms_sums[threads / warp_size];
+    const int rank = blockIdx.x;
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    const float* row = input + static_cast<size_t>(blockIdx.y) * width;
+    const float* weights = up + rank * width;
+    float squares = 0.0f, dot = 0.0f;
+    for (int col = threadIdx.x; col < width; col += threads) {
+        const float value = row[col];
+        dot = fmaf(value * scale[col], weights[col], dot);
+        if (rank == 0) squares = fmaf(value, value, squares);
+    }
+    dot = warp_sum(dot);
+    if (rank == 0) squares = warp_sum(squares);
+    if (lane == 0) {
+        up_sums[warp] = dot;
+        if (rank == 0) rms_sums[warp] = squares;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+
+    const int warps = threads / warp_size;
+    dot = warp_sum(lane < warps ? up_sums[lane] : 0.0f);
+    if (rank == 0) squares = warp_sum(lane < warps ? rms_sums[lane] : 0.0f);
+    if (lane == 0) {
+        float* state = scratch + static_cast<size_t>(blockIdx.y) * gated_norm_scratch_floats_per_row;
+        state[rank] = dot;
+        if (rank == 0) state[gate_rank] = rsqrtf(squares / width + epsilon);
+    }
+}
+
+__global__ void gate_down(const float* input, const float* scale, const float* down,
+                          const float* scratch, float* output, int width) {
     __shared__ float gate[gate_rank];
-
-    const int lane = threadIdx.x;
-    const auto row = static_cast<size_t>(blockIdx.x) * width;
-    float squares = 0.0f;
-    for (int col = lane; col < width; col += threads) {
-        const float x = input[row + col];
-        squares = fmaf(x, x, squares);
-    }
-    reduction[lane] = squares;
-    __syncthreads();
-
-    for (int step = threads / 2; step > 0; step /= 2) {
-        if (lane < step) reduction[lane] += reduction[lane + step];
-        __syncthreads();
-    }
-
-    const float rms = rsqrtf(reduction[0] / width + epsilon);
-    for (int col = lane; col < width; col += threads) {
-        normalized[col] = input[row + col] * rms * scale[col];
+    const float* state = scratch + static_cast<size_t>(blockIdx.y) * gated_norm_scratch_floats_per_row;
+    const float rms = state[gate_rank];
+    const int tid = threadIdx.x;
+    if (tid < gate_rank) {
+        const float u = state[tid] * rms;
+        gate[tid] = u / (1.0f + expf(-u));
     }
     __syncthreads();
 
-    const int rank = lane / gate_rank;
-    const int group_lane = lane % gate_rank;
-    float value = 0.0f;
-    for (int col = group_lane; col < width; col += gate_rank) {
-        value = fmaf(up[rank * width + col], normalized[col], value);
+    const int col = blockIdx.x * cols_per_block + tid / components;
+    if (col >= width) return;
+    const int group_lane = tid % components;
+    const float4 weight = reinterpret_cast<const float4*>(down + col * gate_rank)[group_lane];
+    const int k = group_lane * components;
+    float dot = weight.x * gate[k];
+    dot = fmaf(weight.y, gate[k + 1], dot);
+    dot = fmaf(weight.z, gate[k + 2], dot);
+    dot = fmaf(weight.w, gate[k + 3], dot);
+    // Supported widths are a multiple of cols_per_block, so all lanes take the shuffle.
+    for (int stride = components / 2; stride > 0; stride /= 2) {
+        dot += __shfl_down_sync(0xffffffff, dot, stride, components);
     }
-    for (int step = gate_rank / 2; step > 0; step /= 2) {
-        value += __shfl_down_sync(0xffffffff, value, step, gate_rank);
-    }
-    if (group_lane == 0) gate[rank] = value / (1.0f + expf(-value));
-    __syncthreads();
-
-    for (int col = lane; col < width; col += threads) {
-        float projected = 0.0f;
-        for (int k = 0; k < gate_rank; ++k) {
-            projected = fmaf(down[col * gate_rank + k], gate[k], projected);
-        }
-        output[row + col] = 2.0f * normalized[col] / (1.0f + expf(-projected));
+    if (group_lane == 0) {
+        const auto i = static_cast<size_t>(blockIdx.y) * width + col;
+        output[i] = 2.0f * input[i] * rms * scale[col] / (1.0f + expf(-dot));
     }
 }
 
 }  // namespace
 
 cudaError_t gated_norm_cuda(const float* input, const float* scale, const float* up,
-                           const float* down, float* output, int width, int rows,
+                           const float* down, float* output, float* scratch, int width, int rows,
                            float epsilon, cudaStream_t stream) {
-    if ((width != 512 && width != 1536 && width != 2560) || rows <= 0 || !(epsilon > 0.0f)) {
+    if ((width != 512 && width != 1536 && width != 2560) || rows <= 0 || rows > 65535 || !(epsilon > 0.0f))
         return cudaErrorInvalidValue;
-    }
-    gated_norm<<<rows, threads, width * sizeof(float), stream>>>(
-        input, scale, up, down, output, width, epsilon);
+    rms_and_up<<<dim3(gate_rank, rows), threads, 0, stream>>>(input, scale, up, scratch, width, epsilon);
+    if (const auto error = cudaGetLastError(); error != cudaSuccess) return error;
+    gate_down<<<dim3(width / cols_per_block, rows), threads, 0, stream>>>(input, scale, down, scratch, output, width);
     return cudaGetLastError();
 }
 

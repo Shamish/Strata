@@ -62,12 +62,13 @@ struct Weight {
 
 struct Norm {
     Weight scale, up, down;
+    Buffer scratch{gated_norm_scratch_floats_per_row * sizeof(float)};
     Norm(const GgufFile& f, const std::string& stem)
         : scale(f, stem + ".weight"), up(f, stem + "_gate_up.weight"), down(f, stem + "_gate_down.weight") {}
 
     void apply(const float* input, float* output, float epsilon, cudaStream_t stream) const {
         check(gated_norm_cuda(input, scale.storage.floats(), up.storage.floats(), down.storage.floats(),
-                              output, scale.width, 1, epsilon, stream));
+                              output, scratch.floats(), scale.width, 1, epsilon, stream));
     }
 };
 

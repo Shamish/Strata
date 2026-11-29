@@ -56,7 +56,8 @@ void compare(const strata::GgufFile& file, const char* prefix, int width) {
     }
 
     DeviceFloats data(input), s(scale), u(up), d(down);
-    check(strata::gigachat4::gated_norm_cuda(data.data, s.data, u.data, d.data, data.data,
+    DeviceFloats scratch(std::vector<float>(rows * strata::gigachat4::gated_norm_scratch_floats_per_row));
+    check(strata::gigachat4::gated_norm_cuda(data.data, s.data, u.data, d.data, data.data, scratch.data,
                                            width, rows, epsilon, nullptr));
     std::vector<float> result(input.size());
     check(cudaMemcpy(result.data(), data.data, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
