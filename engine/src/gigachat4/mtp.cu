@@ -1,0 +1,129 @@
+#include "strata/gigachat4/mtp.cuh"
+
+#include "device_weights.cuh"
+#include "strata/gigachat4/sparse_projection.cuh"
+#include "strata/kernels/iq_kernels.hpp"
+
+namespace strata::gigachat4 {
+namespace {
+
+using detail::Buffer;
+using detail::Norm;
+using detail::Weight;
+using detail::check;
+
+constexpr int threads = 256;
+constexpr int draft_layer = 32;
+constexpr int merged_width = 2 * hidden_width;
+
+const TensorInfo& draft_weight(const GgufFile& f, const char* primary, const char* secondary) {
+    if (const auto* t = f.find(primary)) return *t;
+    return detail::tensor(f, secondary);
+}
+
+const TensorInfo& draft_head(const GgufFile& f) {
+    if (const auto* t = f.find("blk.32.nextn.shared_head_head.weight")) return *t;
+    return draft_weight(f, "output.weight", "token_embd.weight");
+}
+
+__global__ void concat(const float* left, const float* right, float* dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int row = i / hidden_width;
+    const int col = i % hidden_width;
+    dst[row * merged_width + col] = left[i];
+    dst[row * merged_width + hidden_width + col] = right[i];
+}
+
+__global__ void softcap(float* logits, int count, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) logits[i] = limit * tanhf(logits[i] / limit);
+}
+
+float read_limit(const GgufFile& f) {
+    const auto* v = f.get("gigachat4.final_logit_softcapping");
+    if (!v || v->type != MetaType::F32 || !std::isfinite(v->f) || v->f <= 0)
+        throw std::runtime_error("Invalid GigaChat4 draft logit softcap");
+    return v->f;
+}
+
+}  // namespace
+
+struct MtpDraft::Impl {
+    cudaStream_t stream;
+    float eps, limit;
+    Weight embedding, merge, head;
+    Norm embedding_norm, hidden_norm, before_attn, after_attn, before_ffn, after_ffn, head_norm;
+    SparseAttention attention;
+    detail::DenseFeedForward ffn;
+    Buffer e{hidden_width * prefill_rows * sizeof(float)}, h{hidden_width * prefill_rows * sizeof(float)},
+        fused{merged_width * prefill_rows * sizeof(float)}, residual{hidden_width * prefill_rows * sizeof(float)},
+        norm{hidden_width * prefill_rows * sizeof(float)}, activation{hidden_width * prefill_rows * sizeof(float)};
+    Buffer quantized{kernels::native_q8_1_bytes(merged_width, prefill_rows)};
+
+    Impl(const GgufFile& f, int context, cudaStream_t s)
+        : stream(s), eps(detail::epsilon(f)), limit(read_limit(f)),
+          embedding(f, draft_weight(f, "blk.32.nextn.embed_tokens.weight", "token_embd.weight")),
+          merge(f, "blk.32.nextn.eh_proj.weight"), head(f, draft_head(f)),
+          embedding_norm(f, "blk.32.nextn.enorm"), hidden_norm(f, "blk.32.nextn.hnorm"),
+          before_attn(f, "blk.32.attn_norm"), after_attn(f, "blk.32.post_attention_norm"),
+          before_ffn(f, "blk.32.ffn_norm"), after_ffn(f, "blk.32.post_ffw_norm"),
+          head_norm(f, f.find("blk.32.nextn.shared_head_norm.weight")
+                           ? "blk.32.nextn.shared_head_norm" : "output_norm"),
+          attention(f, draft_layer, context, s), ffn(f, draft_layer, s) {
+        if (!stream || !kernels::embed_type_supported(embedding.type))
+            throw std::runtime_error("Unsupported GigaChat4 draft stream or embedding");
+    }
+
+    void step(SparseMlaWorkspace& workspace, const int32_t* tokens, const float* previous,
+              float* hidden, float* logits, int rows) {
+        if (!tokens || !previous || rows <= 0 || rows > prefill_rows)
+            throw std::runtime_error("Invalid GigaChat4 MTP inputs");
+        const int n = hidden_width * rows;
+        const int blocks = (n + threads - 1) / threads;
+        kernels::iq_embed_rows(embedding.type, embedding.storage.data(), embedding.bytes / embedding.rows,
+                               tokens, rows, hidden_width, e.floats(), stream);
+        embedding_norm.apply(e.floats(), e.floats(), eps, stream, rows);
+        hidden_norm.apply(previous, h.floats(), eps, stream, rows);
+        concat<<<blocks, threads, 0, stream>>>(e.floats(), h.floats(), fused.floats(), n);
+        check(cudaGetLastError());
+        kernels::native_quantize_q8_1(fused.floats(), quantized.data(), merged_width, rows, stream);
+        merge.project(quantized.data(), residual.floats(), stream, rows);
+        before_attn.apply(residual.floats(), norm.floats(), eps, stream, rows);
+        const bool kv_only = !hidden && !logits;
+        attention.step(workspace, norm.floats(), kv_only ? nullptr : activation.floats(), rows);
+        // For a KV-only catch-up pass, the rest of the draft graph is unused.
+        if (kv_only) return;
+        after_attn.apply(activation.floats(), norm.floats(), eps, stream, rows);
+        detail::residual_add<<<blocks, threads, 0, stream>>>(residual.floats(), norm.floats(), residual.floats(), n);
+        check(cudaGetLastError());
+
+        before_ffn.apply(residual.floats(), norm.floats(), eps, stream, rows);
+        ffn.step(norm.floats(), activation.floats(), rows);
+        after_ffn.apply(activation.floats(), norm.floats(), eps, stream, rows);
+        detail::residual_add<<<blocks, threads, 0, stream>>>(residual.floats(), norm.floats(), residual.floats(), n);
+        check(cudaGetLastError());
+        float* normalized = hidden ? hidden : norm.floats();
+        head_norm.apply(residual.floats(), normalized, eps, stream, rows);
+        if (logits) {
+            kernels::native_quantize_q8_1(normalized, quantized.data(), hidden_width, rows, stream);
+            head.project(quantized.data(), logits, stream, rows);
+            const int values = head.rows * rows;
+            softcap<<<(values + threads - 1) / threads, threads, 0, stream>>>(logits, values, limit);
+            check(cudaGetLastError());
+        }
+    }
+};
+
+MtpDraft::MtpDraft(const GgufFile& f, int context, cudaStream_t stream)
+    : impl_(std::make_unique<Impl>(f, context, stream)) {}
+MtpDraft::~MtpDraft() = default;
+
+void MtpDraft::step(SparseMlaWorkspace& w, const int32_t* tokens, const float* previous,
+                    float* hidden, float* logits, int rows) {
+    impl_->step(w, tokens, previous, hidden, logits, rows);
+}
+
+void MtpDraft::rewind(int position) { impl_->attention.rewind(position); }
+
+}  // namespace strata::gigachat4

@@ -239,7 +239,7 @@ struct SparseAttention::Impl {
     void step(SparseMlaWorkspace& workspace, const float* input, float* output, int rows) {
         if (rows <= 0 || rows > prefill_rows || rows > context - position)
             throw std::runtime_error("Invalid GigaChat4 sparse attention batch or context exhausted");
-        const bool uses_index = position + rows > indexer_top_k;
+        const bool uses_index = output && position + rows > indexer_top_k;
         const auto quantize = [&](const float* source, int width) {
             kernels::native_quantize_q8_1(source, quantized.data(), width, rows, stream);
         };
@@ -247,32 +247,25 @@ struct SparseAttention::Impl {
             weight.project(quantized.data(), destination.floats(), stream, rows);
         };
         quantize(input, embedding);
-        project(q_a, qr);
         project(kv_a, kv_raw);
         project(index_k, ik);
-        project(gate_w, gate);
-        if (uses_index) project(index_w, iw);
+        if (output) {
+            project(q_a, qr);
+            project(gate_w, gate);
+            if (uses_index) project(index_w, iw);
 
-        q_norm.apply(qr.floats(), qr.floats(), eps, stream, rows);
-        const int qr_size = q_rank * rows;
-        scale_f32<<<(qr_size + threads - 1) / threads, threads, 0, stream>>>(
-            qr.floats(), qr_size, std::sqrt(float(embedding) / q_rank));
-        check(cudaGetLastError());
-        quantize(qr.floats(), q_rank);
-        project(q_b, q_raw);
-        if (uses_index) project(index_q, iq_raw);
+            q_norm.apply(qr.floats(), qr.floats(), eps, stream, rows);
+            const int qr_size = q_rank * rows;
+            scale_f32<<<(qr_size + threads - 1) / threads, threads, 0, stream>>>(
+                qr.floats(), qr_size, std::sqrt(float(embedding) / q_rank));
+            check(cudaGetLastError());
+            quantize(qr.floats(), q_rank);
+            project(q_b, q_raw);
+            if (uses_index) project(index_q, iq_raw);
+        }
 
         for (int t = 0; t < rows; ++t) {
             const int pos = position + t;
-            if (pos >= indexer_top_k) {
-                prep_index<<<indexer_heads, indexer_width, 0, stream>>>(
-                    iq_raw.floats() + t * indexer_heads * indexer_width, nullptr, iq.as<__half>(), rope, pos);
-                check(cudaGetLastError());
-            }
-            prepare_query<<<mla_heads, ordinary_width, 0, stream>>>(
-                q_raw.floats() + t * mla_heads * q_width, q_nope.as<__half>(), q.floats(), rope, pos);
-            check(cudaGetLastError());
-            k_b.project(blas.handle, q_nope.as<__half>(), q.floats(), mla_key_width);
             const auto* raw_value = kv_raw.floats() + t * mla_key_width;
             kv_norm.apply(raw_value, kv.floats(), eps, stream);
             append_key<<<1, threads, 0, stream>>>(kv.floats(), raw_value,
@@ -285,6 +278,16 @@ struct SparseAttention::Impl {
             prep_index<<<1, indexer_width, 0, stream>>>(index_key, index_norm.storage.floats(),
                 index_keys.as<__half>() + static_cast<size_t>(pos) * indexer_width, rope, pos);
             check(cudaGetLastError());
+            if (!output) continue;
+            if (pos >= indexer_top_k) {
+                prep_index<<<indexer_heads, indexer_width, 0, stream>>>(
+                    iq_raw.floats() + t * indexer_heads * indexer_width, nullptr, iq.as<__half>(), rope, pos);
+                check(cudaGetLastError());
+            }
+            prepare_query<<<mla_heads, ordinary_width, 0, stream>>>(
+                q_raw.floats() + t * mla_heads * q_width, q_nope.as<__half>(), q.floats(), rope, pos);
+            check(cudaGetLastError());
+            k_b.project(blas.handle, q_nope.as<__half>(), q.floats(), mla_key_width);
 
             // The constant positive indexer score factor has no effect on top-k.
             workspace.attend(keys.as<__half>(), q.floats(), index_keys.as<__half>(), iq.as<__half>(),
@@ -295,12 +298,13 @@ struct SparseAttention::Impl {
             v_b.project(blas.handle, attn_half.as<__half>(), expanded.floats() + t * expanded_value_width, ordinary_width);
         }
 
+        position += rows;
+        if (!output) return;
         const int values = expanded_value_width * rows;
         apply_gate<<<values / threads, threads, 0, stream>>>(expanded.floats(), gate.floats(), values);
         check(cudaGetLastError());
         quantize(expanded.floats(), expanded_value_width);
         out_w.project(quantized.data(), output, stream, rows);
-        position += rows;
     }
 };
 
@@ -308,5 +312,10 @@ SparseAttention::SparseAttention(const GgufFile& f, int layer, int context, cuda
     : impl_(std::make_unique<Impl>(f, layer, context, stream)) {}
 SparseAttention::~SparseAttention() = default;
 void SparseAttention::step(SparseMlaWorkspace& w, const float* input, float* output, int rows) { impl_->step(w, input, output, rows); }
+
+void SparseAttention::rewind(int position) {
+    if (position < 0 || position > impl_->position) throw std::runtime_error("Invalid GigaChat4 KV rewind");
+    impl_->position = position;
+}
 
 }  // namespace strata::gigachat4

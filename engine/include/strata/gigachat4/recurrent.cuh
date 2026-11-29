@@ -9,6 +9,11 @@ namespace strata::gigachat4 {
 cudaError_t recurrent_step_cuda(float* state, const float* q, const float* k, const float* v,
                                const float* log_decay, const float* beta, const float* z,
                                const float* rms_weight, float* output, float epsilon,
-                               cudaStream_t stream);
+                               cudaStream_t stream, float* checkpoint = nullptr);
+
+// Four-tap convolution and Q/K L2 normalization for GigaChat4. Checkpoints
+// store the updated history or state, using the same layout as the live buffer.
+cudaError_t recurrent_conv_cuda(float* history, const float* qkv, const float* weights, float* output,
+                               cudaStream_t stream, float* checkpoint = nullptr);
 
 }  // namespace strata::gigachat4

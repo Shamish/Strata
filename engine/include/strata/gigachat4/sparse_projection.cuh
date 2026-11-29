@@ -18,7 +18,9 @@ public:
     ~SparseAttention();
 
     // Workspace and activations belong to the same CUDA device and stream.
+    // With a null output only the KV/index cache is populated.
     void step(SparseMlaWorkspace& workspace, const float* input, float* output, int rows = 1);
+    void rewind(int position);
 
 private:
     struct Impl;

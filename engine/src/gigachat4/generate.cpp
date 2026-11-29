@@ -67,8 +67,8 @@ void compare(const std::vector<float>& logits, const std::filesystem::path& path
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::cerr << "usage: strata-gigachat4-generate MODEL.gguf CONTEXT TOKEN_FILE NEW_TOKENS\n"
+    if ((argc != 5 && argc != 6) || (argc == 6 && std::string_view(argv[5]) != "--mtp-3")) {
+        std::cerr << "usage: strata-gigachat4-generate MODEL.gguf CONTEXT TOKEN_FILE NEW_TOKENS [--mtp-3]\n"
                      "       strata-gigachat4-generate MODEL.gguf CONTEXT --oracle LLAMA_REFERENCE_DIR\n";
         return 2;
     }
@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
         const auto layout = strata::gigachat4::load_layout(f);
         const auto context = number(argv[2]);
         const bool oracle = std::string_view(argv[3]) == "--oracle";
+        const bool mtp = argc == 6;
+        if (oracle && mtp) throw std::runtime_error("Use the separate MTP oracle check for draft logits");
         const auto prompt = oracle ? std::vector<int>{345, 1219, 72, 922} : token_file(argv[3]);
         const auto new_tokens = oracle ? 0 : number(argv[4]);
         if (context <= 0 || new_tokens < 0 || prompt.empty() ||
@@ -85,7 +87,7 @@ int main(int argc, char** argv) {
         Stream stream;
         std::vector<float> logits(layout.vocabulary);
         const auto start = Clock::now();
-        strata::gigachat4::CudaSession session(f, context, stream.handle);
+        strata::gigachat4::CudaSession session(f, context, stream.handle, mtp);
         check(cudaStreamSynchronize(stream.handle));
         size_t free_bytes, total_bytes;
         check(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -105,11 +107,21 @@ int main(int argc, char** argv) {
             int token = session.greedy_token();
             const auto prefill_end = Clock::now();
             std::vector<int> output;
-            for (int i = 0; i < new_tokens; ++i) {
-                output.push_back(token);
-                if (i + 1 < new_tokens) {
-                    session.decode(token);
-                    token = session.greedy_token();
+            int draft_proposed = 0, draft_accepted = 0;
+            while (output.size() < size_t(new_tokens)) {
+                const int remaining = new_tokens - output.size();
+                if (mtp && remaining > 1) {
+                    const auto round = session.speculate(token, std::min(4, remaining - 1));
+                    output.insert(output.end(), round.tokens.begin(), round.tokens.begin() + round.accepted);
+                    token = round.next;
+                    draft_proposed += round.proposed;
+                    draft_accepted += round.accepted - 1;
+                } else {
+                    output.push_back(token);
+                    if (remaining > 1) {
+                        session.decode(token);
+                        token = session.greedy_token();
+                    }
                 }
             }
             const auto decode_end = Clock::now();
@@ -118,7 +130,9 @@ int main(int argc, char** argv) {
             const auto tg = std::chrono::duration<double>(decode_end - prefill_end).count();
             std::cerr << "prompt_tokens=" << prompt.size() << " prefill_tps=" << prompt.size() / pp
                       << " generated_tokens=" << output.size() << " decode_tps="
-                      << (new_tokens > 1 ? (new_tokens - 1) / tg : 0.0) << '\n';
+                      << (new_tokens > 1 ? (new_tokens - 1) / tg : 0.0);
+            if (mtp) std::cerr << " draft_proposed=" << draft_proposed << " draft_accepted=" << draft_accepted;
+            std::cerr << '\n';
         }
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

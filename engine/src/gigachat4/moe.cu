@@ -3,6 +3,7 @@
 #include "device_weights.cuh"
 #include "strata/kernels/native_moe.hpp"
 #include <cublas_v2.h>
+#include <cub/block/block_radix_sort.cuh>
 
 namespace strata::gigachat4 {
 namespace {
@@ -16,6 +17,8 @@ constexpr int expert_count = 192;
 constexpr int expert_width = 768;
 constexpr int selected = 8;
 constexpr int threads = 256;
+constexpr int route_threads = 128;
+constexpr int route_items = 2;
 
 std::string prefix_for(int layer) {
     if (layer <= 0 || layer >= 32) throw std::runtime_error("GigaChat4 layer has no routed experts");
@@ -61,45 +64,38 @@ struct Blas {
 };
 
 __global__ void route(const float* logits, const float* bias, int32_t* ids, float* weights, float scale) {
-    __shared__ float score[threads], probability[expert_count];
-    __shared__ int index[threads];
-    const int i = threadIdx.x;
-    logits += blockIdx.x * expert_count;
-    ids += blockIdx.x * selected;
-    weights += blockIdx.x * selected;
-    float s = -INFINITY;
-    if (i < expert_count) {
-        const float p = 1.0f / (1.0f + expf(-logits[i]));
-        probability[i] = p;
-        s = p + bias[i];
-    }
-    score[i] = s;
-    index[i] = i;
-    __syncthreads();
+    using Sort = cub::BlockRadixSort<float, route_threads, route_items, int>;
+    __shared__ Sort::TempStorage sort;
+    __shared__ float probability[expert_count];
+    __shared__ int chosen[selected];
+    const int lane = threadIdx.x, row = blockIdx.x;
+    float scores[route_items];
+    int indices[route_items];
 
-    for (int width = 2; width <= threads; width *= 2) {
-        for (int stride = width / 2; stride > 0; stride /= 2) {
-            const int j = i ^ stride;
-            if (i < j) {
-                const bool i_preferred = score[i] > score[j] || (score[i] == score[j] && index[i] < index[j]);
-                if (i_preferred != ((i & width) == 0)) {
-                    const float other_score = score[j];
-                    const int other_index = index[j];
-                    score[j] = score[i];
-                    index[j] = index[i];
-                    score[i] = other_score;
-                    index[i] = other_index;
-                }
-            }
-            __syncthreads();
+#pragma unroll
+    for (int j = 0; j < route_items; ++j) {
+        const int i = lane * route_items + j;
+        indices[j] = i;
+        scores[j] = -INFINITY;
+        if (i < expert_count) {
+            const float p = 1.0f / (1.0f + expf(-logits[row * expert_count + i]));
+            probability[i] = p;
+            scores[j] = p + bias[i];
         }
     }
-
-    if (i < selected) {
+    // Radix sort is stable, so equal scores retain expert-ID order.
+    Sort(sort).SortDescending(scores, indices);
+#pragma unroll
+    for (int j = 0; j < route_items; ++j) {
+        const int i = lane * route_items + j;
+        if (i < selected) chosen[i] = indices[j];
+    }
+    __syncthreads();
+    if (lane < selected) {
         float total = 0.0f;
-        for (int j = 0; j < selected; ++j) total += probability[index[j]];
-        ids[i] = index[i];
-        weights[i] = probability[index[i]] * (scale / fmaxf(total, 6.103515625e-5f));
+        for (int j = 0; j < selected; ++j) total += probability[chosen[j]];
+        ids[row * selected + lane] = chosen[lane];
+        weights[row * selected + lane] = probability[chosen[lane]] * (scale / fmaxf(total, 6.103515625e-5f));
     }
 }
 
@@ -146,7 +142,7 @@ struct MoeFeedForward::Impl {
                 &alpha, router.storage.floats(), embedding, input + row * embedding, 1,
                 &beta, logits.floats() + row * expert_count, 1));
         }
-        route<<<rows, threads, 0, stream>>>(logits.floats(), bias.storage.floats(), ids.as<int32_t>(),
+        route<<<rows, route_threads, 0, stream>>>(logits.floats(), bias.storage.floats(), ids.as<int32_t>(),
                                             weights.floats(), weight_scale);
         check(cudaGetLastError());
 

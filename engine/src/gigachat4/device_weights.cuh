@@ -55,7 +55,6 @@ struct Weight {
         check(cudaMemcpy(storage.data(), f.tensor_data(t), bytes, cudaMemcpyHostToDevice));
     }
     Weight(const GgufFile& f, const std::string& name) : Weight(f, tensor(f, name)) {}
-
     void project(const void* quants, float* output, cudaStream_t stream, int columns = 1) const {
         kernels::native_mmvq(type, storage.data(), quants, output, width, rows, columns, stream);
     }
@@ -91,5 +90,45 @@ static __global__ void residual_add(const float* a, const float* b, float* outpu
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < width) output[i] = a[i] + b[i];
 }
+
+// The trunk's first block and the NextN block use the same dense SwiGLU.
+class DenseFeedForward {
+public:
+    DenseFeedForward(const GgufFile& f, int layer, cudaStream_t stream)
+        : stream_(stream), clamp_(clamp_for(f, layer)), prefix_("blk." + std::to_string(layer) + "."),
+          gate_(f, prefix_ + "ffn_gate.weight"), up_(f, prefix_ + "ffn_up.weight"),
+          down_(f, prefix_ + "ffn_down.weight") {}
+
+    void step(const float* input, float* output, int rows) {
+        kernels::native_quantize_q8_1(input, quantized_.data(), hidden_width, rows, stream_);
+        gate_.project(quantized_.data(), a_.floats(), stream_, rows);
+        up_.project(quantized_.data(), b_.floats(), stream_, rows);
+        clamped_swiglu<<<ffn_width * rows / threads, threads, 0, stream_>>>(
+            a_.floats(), b_.floats(), clamp_, ffn_width * rows);
+        check(cudaGetLastError());
+        kernels::native_quantize_q8_1(a_.floats(), quantized_.data(), ffn_width, rows, stream_);
+        down_.project(quantized_.data(), output, stream_, rows);
+    }
+
+private:
+    static constexpr int ffn_width = 8192;
+    static constexpr int threads = 256;
+
+    static float clamp_for(const GgufFile& f, int layer) {
+        const auto* v = f.get("gigachat4.swiglu_clamp_shexp");
+        if (!v || v->type != MetaType::ARRAY || v->elem != MetaType::F32 ||
+            v->items.size() <= static_cast<size_t>(layer) ||
+            !std::isfinite(v->items[layer].f) || v->items[layer].f <= 0)
+            throw std::runtime_error("Invalid GigaChat4 dense SwiGLU clamp");
+        return v->items[layer].f;
+    }
+
+    cudaStream_t stream_;
+    float clamp_;
+    std::string prefix_;
+    Weight gate_, up_, down_;
+    Buffer quantized_{kernels::native_q8_1_bytes(ffn_width, prefill_rows)};
+    Buffer a_{ffn_width * prefill_rows * sizeof(float)}, b_{ffn_width * prefill_rows * sizeof(float)};
+};
 
 }  // namespace strata::gigachat4::detail
