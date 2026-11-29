@@ -7,13 +7,13 @@ namespace strata { class GgufFile; }
 
 namespace strata::gigachat4 {
 
-// Single-token routed and shared FFN. The input is already normalized.
+// Routed and shared FFN for a single token or a prompt batch. The input is already normalized.
 // Routing, expert selection and the weighted reduction stay on the GPU.
 class MoeFeedForward {
 public:
     MoeFeedForward(const GgufFile& file, int layer, cudaStream_t stream);
     ~MoeFeedForward();
-    void step(const float* input, float* output);
+    void step(const float* input, float* output, int rows = 1);
 
 private:
     struct Impl;

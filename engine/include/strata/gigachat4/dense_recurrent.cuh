@@ -8,6 +8,7 @@ namespace strata { class GgufFile; }
 namespace strata::gigachat4 {
 
 inline constexpr int hidden_width = 2560;
+inline constexpr int prefill_rows = 8;
 
 // Recurrent attention with persistent convolution and DeltaNet state.
 // The input has already passed its gated norm.
@@ -15,7 +16,7 @@ class RecurrentAttention {
 public:
     RecurrentAttention(const GgufFile& file, int layer, cudaStream_t stream);
     ~RecurrentAttention();
-    void step(const float* input, float* output);
+    void step(const float* input, float* output, int rows = 1);
 
 private:
     struct Impl;
@@ -30,7 +31,7 @@ class DenseRecurrentBlock {
 public:
     DenseRecurrentBlock(const GgufFile& file, cudaStream_t stream);
     ~DenseRecurrentBlock();
-    void step(const float* input, float* output);
+    void step(const float* input, float* output, int rows = 1);
 
 private:
     struct Impl;

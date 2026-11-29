@@ -45,6 +45,9 @@ int native_mmvq_b6_rows();
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+// The same row encoding for larger batches of independently indexed projections.
+void native_quantize_q8_1_batch(const float* x, void* x_q8_1, int n_in, int ncols, void* stream);
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 
@@ -156,10 +159,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream);
 // CUDA only. Output rows are packed by slot. ids[slot] on device selects
 // its GGUF matrix. The caller ensures every ID is in range. Q8_1 inputs are
-// either one shared row or a packed row for each slot.
+// packed by input row. Every consecutive slots_per_input slots share one row.
 void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1, float* y,
                                const int32_t* ids, int n_in, int n_out, int slots,
-                               bool per_slot_input, void* stream);
+                               int slots_per_input, void* stream);
 
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / shape / input, in ONE launch,
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).

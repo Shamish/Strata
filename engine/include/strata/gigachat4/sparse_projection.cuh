@@ -11,14 +11,14 @@ class SparseMlaWorkspace;
 
 // Projection, YaRN, latent KV update, sparse attention, and output gate of
 // a single sparse attention layer. The input has already passed its gated norm.
-// This cache starts empty and advances one position per call.
+// This cache starts empty and advances by the number of input rows.
 class SparseAttention {
 public:
     SparseAttention(const GgufFile& file, int layer, int context, cudaStream_t stream);
     ~SparseAttention();
 
     // Workspace and activations belong to the same CUDA device and stream.
-    void step(SparseMlaWorkspace& workspace, const float* input, float* output);
+    void step(SparseMlaWorkspace& workspace, const float* input, float* output, int rows = 1);
 
 private:
     struct Impl;

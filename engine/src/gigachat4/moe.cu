@@ -64,6 +64,9 @@ __global__ void route(const float* logits, const float* bias, int32_t* ids, floa
     __shared__ float score[threads], probability[expert_count];
     __shared__ int index[threads];
     const int i = threadIdx.x;
+    logits += blockIdx.x * expert_count;
+    ids += blockIdx.x * selected;
+    weights += blockIdx.x * selected;
     float s = -INFINITY;
     if (i < expert_count) {
         const float p = 1.0f / (1.0f + expf(-logits[i]));
@@ -109,11 +112,12 @@ struct MoeFeedForward::Impl {
     float expert_clamp, shared_clamp, weight_scale;
     Weight router, bias, gate, up, down, shared_gate, shared_up, shared_down;
 
-    Buffer quantized{std::max(kernels::native_q8_1_bytes(embedding), kernels::native_q8_1_bytes(expert_width, selected))};
-    Buffer logits{expert_count * sizeof(float)}, ids{selected * sizeof(int32_t)}, weights{selected * sizeof(float)};
-    Buffer routed_gate{expert_width * selected * sizeof(float)}, routed_up{expert_width * selected * sizeof(float)};
-    Buffer routed_down{embedding * selected * sizeof(float)};
-    Buffer shared_a{expert_width * sizeof(float)}, shared_b{expert_width * sizeof(float)}, shared_out{embedding * sizeof(float)};
+    Buffer quantized{prefill_rows * std::max(kernels::native_q8_1_bytes(embedding),
+                                              kernels::native_q8_1_bytes(expert_width, selected))};
+    Buffer logits{expert_count * prefill_rows * sizeof(float)}, ids{selected * prefill_rows * sizeof(int32_t)}, weights{selected * prefill_rows * sizeof(float)};
+    Buffer routed_gate{expert_width * selected * prefill_rows * sizeof(float)}, routed_up{expert_width * selected * prefill_rows * sizeof(float)};
+    Buffer routed_down{embedding * selected * prefill_rows * sizeof(float)};
+    Buffer shared_a{expert_width * prefill_rows * sizeof(float)}, shared_b{expert_width * prefill_rows * sizeof(float)}, shared_out{embedding * prefill_rows * sizeof(float)};
 
     Impl(const GgufFile& f, int layer, cudaStream_t s)
         : prefix(prefix_for(layer)), stream(s), blas(s),
@@ -128,45 +132,53 @@ struct MoeFeedForward::Impl {
             throw std::runtime_error("Unsupported GigaChat4 MoE tensor quantization");
     }
 
-    void project_routed(const Weight& weight, Buffer& output, bool per_expert) {
+    void project_routed(const Weight& weight, Buffer& output, int slots, int slots_per_input) {
         kernels::native_mmvq_q4_q6_indexed(weight.type, weight.storage.data(), quantized.data(), output.floats(),
-            ids.as<int32_t>(), weight.width, weight.rows, selected, per_expert, stream);
+            ids.as<int32_t>(), weight.width, weight.rows, slots, slots_per_input, stream);
     }
 
-    void step(const float* input, float* output) {
+    void step(const float* input, float* output, int rows) {
+        if (rows <= 0 || rows > prefill_rows) throw std::runtime_error("Invalid GigaChat4 MoE batch");
         constexpr float alpha = 1.0f, beta = 0.0f;
-        check_blas(cublasSgemv(blas.handle, CUBLAS_OP_T, embedding, expert_count,
-            &alpha, router.storage.floats(), embedding, input, 1, &beta, logits.floats(), 1));
-        route<<<1, threads, 0, stream>>>(logits.floats(), bias.storage.floats(), ids.as<int32_t>(),
-                                        weights.floats(), weight_scale);
+        // Use the decode accumulator for routing. Small score differences can change the selected experts.
+        for (int row = 0; row < rows; ++row) {
+            check_blas(cublasSgemv(blas.handle, CUBLAS_OP_T, embedding, expert_count,
+                &alpha, router.storage.floats(), embedding, input + row * embedding, 1,
+                &beta, logits.floats() + row * expert_count, 1));
+        }
+        route<<<rows, threads, 0, stream>>>(logits.floats(), bias.storage.floats(), ids.as<int32_t>(),
+                                            weights.floats(), weight_scale);
         check(cudaGetLastError());
 
-        kernels::native_quantize_q8_1(input, quantized.data(), embedding, 1, stream);
-        project_routed(gate, routed_gate, false);
-        project_routed(up, routed_up, false);
-        shared_gate.project(quantized.data(), shared_a.floats(), stream);
-        shared_up.project(quantized.data(), shared_b.floats(), stream);
+        kernels::native_quantize_q8_1(input, quantized.data(), embedding, rows, stream);
+        const int slots = selected * rows;
+        project_routed(gate, routed_gate, slots, selected);
+        project_routed(up, routed_up, slots, selected);
+        shared_gate.project(quantized.data(), shared_a.floats(), stream, rows);
+        shared_up.project(quantized.data(), shared_b.floats(), stream, rows);
 
-        detail::clamped_swiglu<<<expert_width * selected / threads, threads, 0, stream>>>(
-            routed_gate.floats(), routed_up.floats(), expert_clamp, expert_width * selected);
+        const int routed_values = expert_width * slots;
+        detail::clamped_swiglu<<<routed_values / threads, threads, 0, stream>>>(
+            routed_gate.floats(), routed_up.floats(), expert_clamp, routed_values);
         check(cudaGetLastError());
-        kernels::native_quantize_q8_1(routed_gate.floats(), quantized.data(), expert_width, selected, stream);
-        project_routed(down, routed_down, true);
+        kernels::native_quantize_q8_1_batch(routed_gate.floats(), quantized.data(), expert_width, slots, stream);
+        project_routed(down, routed_down, slots, 1);
 
-        detail::clamped_swiglu<<<expert_width / threads, threads, 0, stream>>>(
-            shared_a.floats(), shared_b.floats(), shared_clamp, expert_width);
+        const int shared_values = expert_width * rows;
+        detail::clamped_swiglu<<<shared_values / threads, threads, 0, stream>>>(
+            shared_a.floats(), shared_b.floats(), shared_clamp, shared_values);
         check(cudaGetLastError());
-        kernels::native_quantize_q8_1(shared_a.floats(), quantized.data(), expert_width, 1, stream);
-        shared_down.project(quantized.data(), shared_out.floats(), stream);
+        kernels::native_quantize_q8_1(shared_a.floats(), quantized.data(), expert_width, rows, stream);
+        shared_down.project(quantized.data(), shared_out.floats(), stream, rows);
 
-        kernels::native_moe_combine(routed_down.floats(), weights.floats(), shared_out.floats(),
-                                    output, embedding, selected, stream);
+        kernels::native_moe_combine_multi(routed_down.floats(), weights.floats(), shared_out.floats(),
+                                         output, embedding, selected, rows, stream);
     }
 };
 
 MoeFeedForward::MoeFeedForward(const GgufFile& f, int layer, cudaStream_t stream)
     : impl_(std::make_unique<Impl>(f, layer, stream)) {}
 MoeFeedForward::~MoeFeedForward() = default;
-void MoeFeedForward::step(const float* input, float* output) { impl_->step(input, output); }
+void MoeFeedForward::step(const float* input, float* output, int rows) { impl_->step(input, output, rows); }
 
 }  // namespace strata::gigachat4

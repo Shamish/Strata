@@ -52,7 +52,11 @@ __global__ void best_final(const BestToken* blocks, int n, int32_t* token) {
     if (threadIdx.x == 0) *token = best.id;
 }
 
-__global__ void write_token(int32_t* output, int32_t token) { *output = token; }
+struct TokenChunk { int32_t ids[prefill_rows]; };
+
+__global__ void write_tokens(int32_t* output, TokenChunk input, int rows) {
+    if (threadIdx.x < rows) output[threadIdx.x] = input.ids[threadIdx.x];
+}
 
 __global__ void softcap(float* logits, int count, float limit) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -84,20 +88,21 @@ struct RoutedBlock {
         }
     }
 
-    void step(SparseMlaWorkspace& workspace, float* row, float* a, float* b, float eps, cudaStream_t stream) {
+    void step(SparseMlaWorkspace& workspace, float* row, float* a, float* b, float eps,
+              cudaStream_t stream, int rows) {
+        const int n = rows * hidden_width;
         const auto add = [&](const float* x) {
-            detail::residual_add<<<(hidden_width + threads - 1) / threads, threads, 0, stream>>>(
-                row, x, row, hidden_width);
+            detail::residual_add<<<(n + threads - 1) / threads, threads, 0, stream>>>(row, x, row, n);
             check(cudaGetLastError());
         };
-        attn_norm.apply(row, a, eps, stream);
-        if (recurrent) recurrent->step(a, b);
-        else sparse->step(workspace, a, b);
-        attn_post.apply(b, a, eps, stream);
+        attn_norm.apply(row, a, eps, stream, rows);
+        if (recurrent) recurrent->step(a, b, rows);
+        else sparse->step(workspace, a, b, rows);
+        attn_post.apply(b, a, eps, stream, rows);
         add(a);
-        ffn_norm.apply(row, a, eps, stream);
-        moe.step(a, b);
-        ffn_post.apply(b, a, eps, stream);
+        ffn_norm.apply(row, a, eps, stream, rows);
+        moe.step(a, b, rows);
+        ffn_post.apply(b, a, eps, stream, rows);
         add(a);
     }
 };
@@ -115,8 +120,8 @@ struct CudaSession::Impl {
     Norm output_norm;
     Weight embedding;
     std::unique_ptr<Weight> output;
-    Buffer token{sizeof(int32_t)}, row{hidden_width * sizeof(float)},
-        a{hidden_width * sizeof(float)}, b{hidden_width * sizeof(float)};
+    Buffer token{prefill_rows * sizeof(int32_t)}, row{prefill_rows * hidden_width * sizeof(float)},
+        a{prefill_rows * hidden_width * sizeof(float)}, b{prefill_rows * hidden_width * sizeof(float)};
     Buffer quantized{kernels::native_q8_1_bytes(hidden_width)};
     Buffer logits, winners;
     bool logits_available = false;
@@ -134,15 +139,18 @@ struct CudaSession::Impl {
         }
     }
 
-    void step(int32_t id, bool with_logits) {
-        write_token<<<1, 1, 0, stream>>>(token.as<int32_t>(), id);
+    void step(std::span<const int> ids, bool with_logits) {
+        const int rows = ids.size();
+        TokenChunk chunk{};
+        std::copy(ids.begin(), ids.end(), chunk.ids);
+        write_tokens<<<1, prefill_rows, 0, stream>>>(token.as<int32_t>(), chunk, rows);
         check(cudaGetLastError());
         kernels::iq_embed_rows(embedding.type, embedding.storage.data(), embedding.bytes / layout.vocabulary,
-                               token.as<int32_t>(), 1, hidden_width, row.floats(), stream);
-        first.step(row.floats(), row.floats());
-        for (const auto& layer : layers) layer->step(workspace, row.floats(), a.floats(), b.floats(), eps, stream);
+                               token.as<int32_t>(), rows, hidden_width, row.floats(), stream);
+        first.step(row.floats(), row.floats(), rows);
+        for (const auto& layer : layers) layer->step(workspace, row.floats(), a.floats(), b.floats(), eps, stream, rows);
         if (with_logits) {
-            output_norm.apply(row.floats(), a.floats(), eps, stream);
+            output_norm.apply(row.floats() + (rows - 1) * hidden_width, a.floats(), eps, stream);
             kernels::native_quantize_q8_1(a.floats(), quantized.data(), hidden_width, 1, stream);
             const auto& head = output ? *output : embedding;
             head.project(quantized.data(), logits.floats(), stream);
@@ -150,7 +158,7 @@ struct CudaSession::Impl {
             softcap<<<(n + threads - 1) / threads, threads, 0, stream>>>(logits.floats(), n, limit);
             check(cudaGetLastError());
         }
-        ++position;
+        position += rows;
         logits_available = with_logits;
     }
 
@@ -160,7 +168,10 @@ struct CudaSession::Impl {
         for (int id : ids) {
             if (id < 0 || uint64_t(id) >= layout.vocabulary) throw std::runtime_error("GigaChat4 token ID out of range");
         }
-        for (size_t i = 0; i < ids.size(); ++i) step(ids[i], i + 1 == ids.size());
+        for (size_t i = 0; i < ids.size(); i += prefill_rows) {
+            const auto count = std::min<size_t>(prefill_rows, ids.size() - i);
+            step(ids.subspan(i, count), i + count == ids.size());
+        }
     }
 };
 

@@ -215,14 +215,14 @@ struct SparseAttention::Impl {
     Weight q_a, q_b, kv_a, index_q, index_k, index_norm, index_w, gate_w, out_w;
     HeadMatrix k_b, v_b;
     Buffer keys, index_keys;
-    Buffer quantized{kernels::native_q8_1_bytes(expanded_value_width)};
-    Buffer qr{q_rank * sizeof(float)}, q_raw{mla_heads * q_width * sizeof(float)};
+    Buffer quantized{kernels::native_q8_1_bytes(expanded_value_width, prefill_rows)};
+    Buffer qr{q_rank * prefill_rows * sizeof(float)}, q_raw{mla_heads * q_width * prefill_rows * sizeof(float)};
     Buffer q_nope{mla_heads * ordinary_width * sizeof(__half)}, q{mla_heads * mla_key_width * sizeof(float)};
-    Buffer kv_raw{mla_key_width * sizeof(float)}, kv{latent_width * sizeof(float)};
-    Buffer iq_raw{indexer_heads * indexer_width * sizeof(float)}, iq{indexer_heads * indexer_width * sizeof(__half)};
-    Buffer ik{indexer_width * sizeof(float)}, iw{indexer_heads * sizeof(float)};
+    Buffer kv_raw{mla_key_width * prefill_rows * sizeof(float)}, kv{latent_width * sizeof(float)};
+    Buffer iq_raw{indexer_heads * indexer_width * prefill_rows * sizeof(float)}, iq{indexer_heads * indexer_width * sizeof(__half)};
+    Buffer ik{indexer_width * prefill_rows * sizeof(float)}, iw{indexer_heads * prefill_rows * sizeof(float)};
     Buffer attn{mla_heads * latent_width * sizeof(float)}, attn_half{mla_heads * latent_width * sizeof(__half)};
-    Buffer expanded{expanded_value_width * sizeof(float)}, gate{expanded_value_width * sizeof(float)};
+    Buffer expanded{expanded_value_width * prefill_rows * sizeof(float)}, gate{expanded_value_width * prefill_rows * sizeof(float)};
 
     Impl(const GgufFile& f, int layer, int cap, cudaStream_t s)
         : prefix(validated_layer(layer)), context(validated_context(cap)), stream(s), blas(s), rope(yarn(f)), eps(epsilon(f)),
@@ -236,63 +236,77 @@ struct SparseAttention::Impl {
           keys(static_cast<size_t>(context) * mla_key_width * sizeof(__half)),
           index_keys(static_cast<size_t>(context) * indexer_width * sizeof(__half)) {}
 
-    void quantize(const float* input, int width) {
-        kernels::native_quantize_q8_1(input, quantized.data(), width, 1, stream);
-    }
-    void project(const Weight& w, const Buffer& out) { w.project(quantized.data(), out.floats(), stream); }
-
-    void step(SparseMlaWorkspace& workspace, const float* input, float* output) {
-        if (position == context) throw std::runtime_error("GigaChat4 sparse attention context exhausted");
+    void step(SparseMlaWorkspace& workspace, const float* input, float* output, int rows) {
+        if (rows <= 0 || rows > prefill_rows || rows > context - position)
+            throw std::runtime_error("Invalid GigaChat4 sparse attention batch or context exhausted");
+        const bool uses_index = position + rows > indexer_top_k;
+        const auto quantize = [&](const float* source, int width) {
+            kernels::native_quantize_q8_1(source, quantized.data(), width, rows, stream);
+        };
+        const auto project = [&](const Weight& weight, const Buffer& destination) {
+            weight.project(quantized.data(), destination.floats(), stream, rows);
+        };
         quantize(input, embedding);
         project(q_a, qr);
         project(kv_a, kv_raw);
         project(index_k, ik);
         project(gate_w, gate);
-        if (position >= indexer_top_k) project(index_w, iw);
+        if (uses_index) project(index_w, iw);
 
-        q_norm.apply(qr.floats(), qr.floats(), eps, stream);
-        scale_f32<<<(q_rank + threads - 1) / threads, threads, 0, stream>>>(qr.floats(), q_rank, std::sqrt(float(embedding) / q_rank));
+        q_norm.apply(qr.floats(), qr.floats(), eps, stream, rows);
+        const int qr_size = q_rank * rows;
+        scale_f32<<<(qr_size + threads - 1) / threads, threads, 0, stream>>>(
+            qr.floats(), qr_size, std::sqrt(float(embedding) / q_rank));
         check(cudaGetLastError());
         quantize(qr.floats(), q_rank);
         project(q_b, q_raw);
-        if (position >= indexer_top_k) {
-            project(index_q, iq_raw);
-            prep_index<<<indexer_heads, indexer_width, 0, stream>>>(iq_raw.floats(), nullptr, iq.as<__half>(), rope, position);
+        if (uses_index) project(index_q, iq_raw);
+
+        for (int t = 0; t < rows; ++t) {
+            const int pos = position + t;
+            if (pos >= indexer_top_k) {
+                prep_index<<<indexer_heads, indexer_width, 0, stream>>>(
+                    iq_raw.floats() + t * indexer_heads * indexer_width, nullptr, iq.as<__half>(), rope, pos);
+                check(cudaGetLastError());
+            }
+            prepare_query<<<mla_heads, ordinary_width, 0, stream>>>(
+                q_raw.floats() + t * mla_heads * q_width, q_nope.as<__half>(), q.floats(), rope, pos);
             check(cudaGetLastError());
+            k_b.project(blas.handle, q_nope.as<__half>(), q.floats(), mla_key_width);
+            const auto* raw_value = kv_raw.floats() + t * mla_key_width;
+            kv_norm.apply(raw_value, kv.floats(), eps, stream);
+            append_key<<<1, threads, 0, stream>>>(kv.floats(), raw_value,
+                keys.as<__half>() + static_cast<size_t>(pos) * mla_key_width, rope, pos,
+                std::sqrt(float(embedding) / latent_width));
+            check(cudaGetLastError());
+            auto* index_key = ik.floats() + t * indexer_width;
+            index_key_rms<<<1, indexer_width, 0, stream>>>(index_key);
+            check(cudaGetLastError());
+            prep_index<<<1, indexer_width, 0, stream>>>(index_key, index_norm.storage.floats(),
+                index_keys.as<__half>() + static_cast<size_t>(pos) * indexer_width, rope, pos);
+            check(cudaGetLastError());
+
+            // The constant positive indexer score factor has no effect on top-k.
+            workspace.attend(keys.as<__half>(), q.floats(), index_keys.as<__half>(), iq.as<__half>(),
+                             iw.floats() + t * indexer_heads, attn.floats(), pos + 1, rope.attention_scale);
+            to_half<<<mla_heads * latent_width / threads, threads, 0, stream>>>(
+                attn.floats(), attn_half.as<__half>(), mla_heads * latent_width);
+            check(cudaGetLastError());
+            v_b.project(blas.handle, attn_half.as<__half>(), expanded.floats() + t * expanded_value_width, ordinary_width);
         }
 
-        prepare_query<<<mla_heads, ordinary_width, 0, stream>>>(q_raw.floats(), q_nope.as<__half>(), q.floats(), rope, position);
-        check(cudaGetLastError());
-        k_b.project(blas.handle, q_nope.as<__half>(), q.floats(), mla_key_width);
-        kv_norm.apply(kv_raw.floats(), kv.floats(), eps, stream);
-        append_key<<<1, threads, 0, stream>>>(kv.floats(), kv_raw.floats(),
-            keys.as<__half>() + static_cast<size_t>(position) * mla_key_width, rope, position,
-            std::sqrt(float(embedding) / latent_width));
-        check(cudaGetLastError());
-        index_key_rms<<<1, indexer_width, 0, stream>>>(ik.floats());
-        check(cudaGetLastError());
-        prep_index<<<1, indexer_width, 0, stream>>>(ik.floats(), index_norm.storage.floats(),
-            index_keys.as<__half>() + static_cast<size_t>(position) * indexer_width, rope, position);
-        check(cudaGetLastError());
-
-        // The constant positive indexer score factor has no effect on top-k.
-        workspace.attend(keys.as<__half>(), q.floats(), index_keys.as<__half>(), iq.as<__half>(),
-                         iw.floats(), attn.floats(), position + 1, rope.attention_scale);
-        to_half<<<mla_heads * latent_width / threads, threads, 0, stream>>>(
-            attn.floats(), attn_half.as<__half>(), mla_heads * latent_width);
-        check(cudaGetLastError());
-        v_b.project(blas.handle, attn_half.as<__half>(), expanded.floats(), ordinary_width);
-        apply_gate<<<expanded_value_width / threads, threads, 0, stream>>>(expanded.floats(), gate.floats(), expanded_value_width);
+        const int values = expanded_value_width * rows;
+        apply_gate<<<values / threads, threads, 0, stream>>>(expanded.floats(), gate.floats(), values);
         check(cudaGetLastError());
         quantize(expanded.floats(), expanded_value_width);
-        out_w.project(quantized.data(), output, stream);
-        ++position;
+        out_w.project(quantized.data(), output, stream, rows);
+        position += rows;
     }
 };
 
 SparseAttention::SparseAttention(const GgufFile& f, int layer, int context, cudaStream_t stream)
     : impl_(std::make_unique<Impl>(f, layer, context, stream)) {}
 SparseAttention::~SparseAttention() = default;
-void SparseAttention::step(SparseMlaWorkspace& w, const float* input, float* output) { impl_->step(w, input, output); }
+void SparseAttention::step(SparseMlaWorkspace& w, const float* input, float* output, int rows) { impl_->step(w, input, output, rows); }
 
 }  // namespace strata::gigachat4

@@ -2,6 +2,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/gigachat4/gated_norm.cuh"
+#include "strata/gigachat4/dense_recurrent.cuh"
 #include "strata/kernels/native_mmvq.hpp"
 
 namespace strata::gigachat4::detail {
@@ -55,20 +56,20 @@ struct Weight {
     }
     Weight(const GgufFile& f, const std::string& name) : Weight(f, tensor(f, name)) {}
 
-    void project(const void* quants, float* output, cudaStream_t stream) const {
-        kernels::native_mmvq(type, storage.data(), quants, output, width, rows, 1, stream);
+    void project(const void* quants, float* output, cudaStream_t stream, int columns = 1) const {
+        kernels::native_mmvq(type, storage.data(), quants, output, width, rows, columns, stream);
     }
 };
 
 struct Norm {
     Weight scale, up, down;
-    Buffer scratch{gated_norm_scratch_floats_per_row * sizeof(float)};
+    Buffer scratch{prefill_rows * gated_norm_scratch_floats_per_row * sizeof(float)};
     Norm(const GgufFile& f, const std::string& stem)
         : scale(f, stem + ".weight"), up(f, stem + "_gate_up.weight"), down(f, stem + "_gate_down.weight") {}
 
-    void apply(const float* input, float* output, float epsilon, cudaStream_t stream) const {
+    void apply(const float* input, float* output, float epsilon, cudaStream_t stream, int rows = 1) const {
         check(gated_norm_cuda(input, scale.storage.floats(), up.storage.floats(), down.storage.floats(),
-                              output, scratch.floats(), scale.width, 1, epsilon, stream));
+                              output, scratch.floats(), scale.width, rows, epsilon, stream));
     }
 };
 
