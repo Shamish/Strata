@@ -1,7 +1,9 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/core/geometry.hpp"
+#if !defined(__HIPCC__)
 #include "strata/gigachat4/recurrent.cuh"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -130,6 +132,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
     h[row * channels + c] = y;
 }
 
+#if !defined(__HIPCC__)
 // Launched after every convolution row has read its prefix from the old history.
 __global__ void gdn_store_conv_history(float* history, const float* qkv, int channels, int rows) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
@@ -140,6 +143,8 @@ __global__ void gdn_store_conv_history(float* history, const float* qkv, int cha
         history[base + i] = row < 0 ? history[base + row + 3] : qkv[row * channels + channel];
     }
 }
+
+#endif
 
 __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                      const uint16_t* __restrict__ wb, const float* __restrict__ dt,
@@ -228,6 +233,7 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
 
 }  // namespace strata::kernels
 
+#if !defined(__HIPCC__)
 namespace strata::gigachat4 {
 
 cudaError_t recurrent_step_cuda(float* state, const float* q, const float* k, const float* v,
@@ -287,3 +293,4 @@ cudaError_t recurrent_batch_cuda(float* history, float* state, const float* qkv,
 }
 
 }  // namespace strata::gigachat4
+#endif
