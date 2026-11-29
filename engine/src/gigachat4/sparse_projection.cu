@@ -217,11 +217,11 @@ struct SparseAttention::Impl {
     Buffer keys, index_keys;
     Buffer quantized{kernels::native_q8_1_bytes(expanded_value_width, prefill_rows)};
     Buffer qr{q_rank * prefill_rows * sizeof(float)}, q_raw{mla_heads * q_width * prefill_rows * sizeof(float)};
-    Buffer q_nope{mla_heads * ordinary_width * sizeof(__half)}, q{mla_heads * mla_key_width * sizeof(float)};
+    Buffer q_nope{mla_heads * ordinary_width * sizeof(__half)}, q{mla_heads * mla_key_width * prefill_rows * sizeof(float)};
     Buffer kv_raw{mla_key_width * prefill_rows * sizeof(float)}, kv{latent_width * sizeof(float)};
-    Buffer iq_raw{indexer_heads * indexer_width * prefill_rows * sizeof(float)}, iq{indexer_heads * indexer_width * sizeof(__half)};
+    Buffer iq_raw{indexer_heads * indexer_width * prefill_rows * sizeof(float)}, iq{indexer_heads * indexer_width * prefill_rows * sizeof(__half)};
     Buffer ik{indexer_width * prefill_rows * sizeof(float)}, iw{indexer_heads * prefill_rows * sizeof(float)};
-    Buffer attn{mla_heads * latent_width * sizeof(float)}, attn_half{mla_heads * latent_width * sizeof(__half)};
+    Buffer attn{mla_heads * latent_width * prefill_rows * sizeof(float)}, attn_half{mla_heads * latent_width * sizeof(__half)};
     Buffer expanded{expanded_value_width * prefill_rows * sizeof(float)}, gate{expanded_value_width * prefill_rows * sizeof(float)};
 
     Impl(const GgufFile& f, int layer, int cap, cudaStream_t s)
@@ -281,25 +281,28 @@ struct SparseAttention::Impl {
             if (!output) continue;
             if (pos >= indexer_top_k) {
                 prep_index<<<indexer_heads, indexer_width, 0, stream>>>(
-                    iq_raw.floats() + t * indexer_heads * indexer_width, nullptr, iq.as<__half>(), rope, pos);
+                    iq_raw.floats() + t * indexer_heads * indexer_width, nullptr, iq.as<__half>() + t * indexer_heads * indexer_width, rope, pos);
                 check(cudaGetLastError());
             }
             prepare_query<<<mla_heads, ordinary_width, 0, stream>>>(
-                q_raw.floats() + t * mla_heads * q_width, q_nope.as<__half>(), q.floats(), rope, pos);
+                q_raw.floats() + t * mla_heads * q_width, q_nope.as<__half>(), q.floats() + t * mla_heads * mla_key_width, rope, pos);
             check(cudaGetLastError());
-            k_b.project(blas.handle, q_nope.as<__half>(), q.floats(), mla_key_width);
+            k_b.project(blas.handle, q_nope.as<__half>(), q.floats() + t * mla_heads * mla_key_width, mla_key_width);
 
-            // The constant positive indexer score factor has no effect on top-k.
-            workspace.attend(keys.as<__half>(), q.floats(), index_keys.as<__half>(), iq.as<__half>(),
-                             iw.floats() + t * indexer_heads, attn.floats(), pos + 1, rope.attention_scale);
+        }
+
+        const int past = position;
+        position += rows;
+        if (!output) return;
+        // Each query sees only its causal prefix, although all its batch's keys are already in the cache.
+        workspace.attend_batch(keys.as<__half>(), q.floats(), index_keys.as<__half>(), iq.as<__half>(),
+                               iw.floats(), attn.floats(), past, rows, rope.attention_scale);
+        for (int t = 0; t < rows; ++t) {
             to_half<<<mla_heads * latent_width / threads, threads, 0, stream>>>(
-                attn.floats(), attn_half.as<__half>(), mla_heads * latent_width);
+                attn.floats() + t * mla_heads * latent_width, attn_half.as<__half>(), mla_heads * latent_width);
             check(cudaGetLastError());
             v_b.project(blas.handle, attn_half.as<__half>(), expanded.floats() + t * expanded_value_width, ordinary_width);
         }
-
-        position += rows;
-        if (!output) return;
         const int values = expanded_value_width * rows;
         apply_gate<<<values / threads, threads, 0, stream>>>(expanded.floats(), gate.floats(), values);
         check(cudaGetLastError());

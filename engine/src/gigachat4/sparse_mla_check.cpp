@@ -116,6 +116,57 @@ void verify(int count) {
     std::printf("causal prefix %d, selected %zu, max absolute error %.3g\n", count, selected.size(), maximum);
 }
 
+void verify_causal_batch() {
+    constexpr int past = indexer_top_k - 3, rows = 8, count = past + rows;
+    constexpr float scale = 1.0f / 16.0f;
+    constexpr int q_stride = mla_heads * mla_key_width;
+    constexpr int iq_stride = indexer_heads * indexer_width;
+    constexpr int out_stride = mla_heads * latent_width;
+
+    std::vector<__half> keys(count * mla_key_width);
+    std::vector<float> query(rows * q_stride);
+    std::vector<__half> index_keys(count * indexer_width);
+    std::vector<__half> index_query(rows * iq_stride);
+    std::vector<float> index_weights(rows * indexer_heads);
+    for (size_t i = 0; i < keys.size(); ++i) keys[i] = __float2half(std::sin(i * 0.017) * 0.4);
+    for (size_t i = 0; i < query.size(); ++i) query[i] = std::cos(i * 0.032) * 0.8;
+    for (size_t i = 0; i < index_keys.size(); ++i) index_keys[i] = __float2half(std::cos(i * 0.007) * 0.2);
+    for (size_t i = 0; i < index_query.size(); ++i) index_query[i] = __float2half(std::sin(i * 0.015) * 0.5);
+    for (size_t i = 0; i < index_weights.size(); ++i) index_weights[i] = std::cos(i * 0.14);
+    // Future rows contain strong values so accidentally including them in an
+    // earlier query changes the result, even after top-k scoring.
+    for (int t = 0; t < rows; ++t) {
+        for (int j = 0; j < latent_width; ++j) keys[(past + t) * mla_key_width + j] = __float2half(t + 1);
+        index_keys[(past + t) * indexer_width] = __float2half(t + 1);
+    }
+
+    Stream stream;
+    SparseMlaWorkspace workspace(count, stream.handle);
+    Device d_keys(keys), d_ik(index_keys), d_iq(index_query);
+    Device d_query(query), d_iw(index_weights);
+    std::vector<float> batch(rows * out_stride), independent(batch.size());
+    Device d_batch(batch), d_independent(independent);
+    workspace.attend_batch(d_keys.data, d_query.data, d_ik.data, d_iq.data, d_iw.data,
+                           d_batch.data, past, rows, scale);
+    for (int t = 0; t < rows; ++t) {
+        workspace.attend(d_keys.data, d_query.data + t * q_stride, d_ik.data,
+                         d_iq.data + t * iq_stride, d_iw.data + t * indexer_heads,
+                         d_independent.data + t * out_stride, past + t + 1, scale);
+    }
+    check(cudaMemcpyAsync(batch.data(), d_batch.data, batch.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost, stream.handle));
+    check(cudaMemcpyAsync(independent.data(), d_independent.data, independent.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost, stream.handle));
+    check(cudaStreamSynchronize(stream.handle));
+    double maximum = 0.0;
+    for (size_t i = 0; i < batch.size(); ++i) {
+        const double error = std::abs(double(batch[i]) - independent[i]);
+        if (!std::isfinite(error) || error > 1e-6) throw std::runtime_error("CUDA causal MLA batch differs from separate prefixes");
+        maximum = std::max(maximum, error);
+    }
+    std::printf("causal batch from prefix %d: %d rows, max absolute error %.3g\n", past, rows, maximum);
+}
+
 }  // namespace
 
 int main() {
@@ -123,6 +174,7 @@ int main() {
         verify(17);
         verify(1025);
         verify(2176);
+        verify_causal_batch();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

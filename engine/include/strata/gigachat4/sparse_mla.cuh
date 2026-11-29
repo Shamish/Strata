@@ -24,6 +24,11 @@ public:
                 const __half* index_query, const float* index_weights, float* output,
                 int count, float scale);
 
+    // Query row i attends through cache position past + i, inclusive.
+    void attend_batch(const __half* keys, const float* query, const __half* index_keys,
+                      const __half* index_query, const float* index_weights, float* output,
+                      int past, int rows, float scale);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

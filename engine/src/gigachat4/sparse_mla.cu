@@ -1,4 +1,5 @@
 #include "strata/gigachat4/sparse_mla.cuh"
+#include "strata/gigachat4/dense_recurrent.cuh"
 
 #include <cublas_v2.h>
 #include <cub/device/device_radix_sort.cuh>
@@ -60,12 +61,12 @@ public:
     cublasHandle_t handle = nullptr;
 };
 
-__global__ void weighted_relu(const float* dots, const float* weights, int n, float* scores, int* ids) {
+__global__ void weighted_relu(const float* dots, const float* weights, int stride, int n, float* scores, int* ids) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= n) return;
     float score = 0;
     for (int h = 0; h < indexer_heads; ++h) {
-        score = fmaf(fmaxf(0.0f, dots[h * n + row]), weights[h], score);
+        score = fmaf(fmaxf(0.0f, dots[h * stride + row]), weights[h], score);
     }
     scores[row] = score;
     ids[row] = row;
@@ -177,7 +178,7 @@ struct SparseMlaWorkspace::Impl {
         if (capacity <= 0 || capacity > 1048576) throw std::runtime_error("Invalid GigaChat4 MLA context");
         if (capacity >= split_threshold) partial.allocate(mla_heads * max_tiles * tile_stride);
         if (capacity <= indexer_top_k) return;
-        dots.allocate(static_cast<size_t>(indexer_heads) * capacity);
+        dots.allocate(static_cast<size_t>(indexer_heads) * capacity * prefill_rows);
         scores.allocate(capacity);
         sorted_scores.allocate(capacity);
         ids.allocate(capacity);
@@ -187,15 +188,10 @@ struct SparseMlaWorkspace::Impl {
         sort_memory.allocate(sort_bytes);
     }
 
-    const int* select(const __half* index_keys, const __half* index_query,
-                      const float* index_weights, int count) {
+    const int* select(const float* index_dots, const float* index_weights, int stride, int count) {
         if (count <= indexer_top_k) return nullptr;
-        constexpr float alpha = 1.0f, beta = 0.0f;
-        check(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, count, indexer_heads, indexer_width,
-                           &alpha, index_keys, CUDA_R_16F, indexer_width, index_query, CUDA_R_16F, indexer_width,
-                           &beta, dots.data(), CUDA_R_32F, count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         weighted_relu<<<(count + threads - 1) / threads, threads, 0, stream>>>(
-            dots.data(), index_weights, count, scores.data(), ids.data());
+            index_dots, index_weights, stride, count, scores.data(), ids.data());
         check(cudaGetLastError());
         size_t bytes = sort_bytes;
         check(cub::DeviceRadixSort::SortPairsDescending(sort_memory.data(), bytes, scores.data(),
@@ -204,11 +200,7 @@ struct SparseMlaWorkspace::Impl {
         return sorted_ids.data();
     }
 
-    void attend(const __half* keys, const float* query, const __half* index_keys,
-                const __half* index_query, const float* index_weights, float* output, int count, float scale) {
-        if (count <= 0 || count > capacity || !std::isfinite(scale) || scale <= 0.0f)
-            throw std::runtime_error("Invalid GigaChat4 MLA step");
-        const int* chosen = select(index_keys, index_query, index_weights, count);
+    void finish(const __half* keys, const float* query, const int* chosen, float* output, int count, float scale) {
         const int selected = std::min(count, indexer_top_k);
         if (selected < split_threshold) {
             latent_attention<false><<<mla_heads, threads, 0, stream>>>(keys, query, chosen, output, selected, scale);
@@ -221,6 +213,35 @@ struct SparseMlaWorkspace::Impl {
         }
         check(cudaGetLastError());
     }
+
+    void attend_batch(const __half* keys, const float* query, const __half* index_keys,
+                      const __half* index_query, const float* index_weights, float* output,
+                      int past, int rows, float scale) {
+        if (past < 0 || rows <= 0 || rows > prefill_rows || rows > capacity - past ||
+            !std::isfinite(scale) || scale <= 0.0f) {
+            throw std::runtime_error("Invalid GigaChat4 MLA batch");
+        }
+        const int count = past + rows;
+        const int first_sparse = std::clamp(indexer_top_k - past, 0, rows);
+        if (first_sparse < rows) {
+            constexpr float alpha = 1.0f, beta = 0.0f;
+            check(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, count,
+                (rows - first_sparse) * indexer_heads, indexer_width, &alpha,
+                index_keys, CUDA_R_16F, indexer_width,
+                index_query + first_sparse * indexer_heads * indexer_width, CUDA_R_16F, indexer_width,
+                &beta, dots.data(), CUDA_R_32F, count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        }
+        for (int row = 0; row < rows; ++row) {
+            const int length = past + row + 1;
+            const int* chosen = nullptr;
+            if (row >= first_sparse) {
+                chosen = select(dots.data() + static_cast<size_t>(row - first_sparse) * count * indexer_heads,
+                                index_weights + row * indexer_heads, count, length);
+            }
+            finish(keys, query + row * mla_heads * mla_key_width, chosen,
+                   output + row * mla_heads * latent_width, length, scale);
+        }
+    }
 };
 
 SparseMlaWorkspace::SparseMlaWorkspace(int context, cudaStream_t stream)
@@ -230,7 +251,14 @@ SparseMlaWorkspace::~SparseMlaWorkspace() = default;
 void SparseMlaWorkspace::attend(const __half* keys, const float* query, const __half* index_keys,
                                 const __half* index_query, const float* index_weights,
                                 float* output, int count, float scale) {
-    impl_->attend(keys, query, index_keys, index_query, index_weights, output, count, scale);
+    if (count <= 0) throw std::runtime_error("Invalid GigaChat4 MLA step");
+    impl_->attend_batch(keys, query, index_keys, index_query, index_weights, output, count - 1, 1, scale);
+}
+
+void SparseMlaWorkspace::attend_batch(const __half* keys, const float* query, const __half* index_keys,
+                                      const __half* index_query, const float* index_weights, float* output,
+                                      int past, int rows, float scale) {
+    impl_->attend_batch(keys, query, index_keys, index_query, index_weights, output, past, rows, scale);
 }
 
 }  // namespace strata::gigachat4
