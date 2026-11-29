@@ -1,0 +1,127 @@
+#include "strata/gigachat4/model.hpp"
+#include "strata/gigachat4/session.cuh"
+
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <string_view>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+void check(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+struct Stream {
+    cudaStream_t handle;
+    Stream() { check(cudaStreamCreateWithFlags(&handle, cudaStreamNonBlocking)); }
+    ~Stream() { cudaStreamDestroy(handle); }
+    Stream(const Stream&) = delete;
+    Stream& operator=(const Stream&) = delete;
+};
+
+int number(std::string_view s) {
+    int value;
+    auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (error != std::errc{} || end != s.data() + s.size()) throw std::runtime_error("Invalid integer");
+    return value;
+}
+
+std::vector<int> token_file(const char* path) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open token file");
+    std::vector<int> tokens;
+    for (std::string token; input >> token;) tokens.push_back(number(token));
+    return tokens;
+}
+
+void compare(const std::vector<float>& logits, const std::filesystem::path& path, int step) {
+    std::vector<float> expected(logits.size());
+    std::ifstream file(path, std::ios::binary);
+    const auto n = logits.size() * sizeof(float);
+    if (!file.read(reinterpret_cast<char*>(expected.data()), n) || file.peek() != EOF)
+        throw std::runtime_error("Cannot read reference logits: " + path.string());
+    double sq = 0, ref_power = 0, cross = 0, actual_power = 0;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        const double a = logits[i], b = expected[i];
+        if (!std::isfinite(a) || !std::isfinite(b)) throw std::runtime_error("Non-finite logit");
+        sq += (a - b) * (a - b);
+        ref_power += b * b;
+        cross += a * b;
+        actual_power += a * a;
+    }
+    const auto best = [](const std::vector<float>& v) { return std::max_element(v.begin(), v.end()) - v.begin(); };
+    const auto a = best(logits), b = best(expected);
+    const double error = std::sqrt(sq / ref_power), cosine = cross / std::sqrt(ref_power * actual_power);
+    std::cout << "step=" << step << " nrmse=" << error << " cosine=" << cosine
+              << " top=" << a << " reference_top=" << b << std::endl;
+    if (error > 0.2 || a != b) throw std::runtime_error("Native logits differ from the llama.cpp reference");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 5) {
+        std::cerr << "usage: strata-gigachat4-generate MODEL.gguf CONTEXT TOKEN_FILE NEW_TOKENS\n"
+                     "       strata-gigachat4-generate MODEL.gguf CONTEXT --oracle LLAMA_REFERENCE_DIR\n";
+        return 2;
+    }
+    try {
+        const strata::GgufFile f(argv[1]);
+        const auto layout = strata::gigachat4::load_layout(f);
+        const auto context = number(argv[2]);
+        const bool oracle = std::string_view(argv[3]) == "--oracle";
+        const auto prompt = oracle ? std::vector<int>{345, 1219, 72, 922} : token_file(argv[3]);
+        const auto new_tokens = oracle ? 0 : number(argv[4]);
+        if (context <= 0 || new_tokens < 0 || prompt.empty() ||
+            prompt.size() + size_t(new_tokens > 0 ? new_tokens - 1 : 0) > size_t(context))
+            throw std::runtime_error("Invalid token count or context");
+        Stream stream;
+        std::vector<float> logits(layout.vocabulary);
+        const auto start = Clock::now();
+        strata::gigachat4::CudaSession session(f, context, stream.handle);
+        check(cudaStreamSynchronize(stream.handle));
+        size_t free_bytes, total_bytes;
+        check(cudaMemGetInfo(&free_bytes, &total_bytes));
+        std::cerr << "ready seconds=" << std::chrono::duration<double>(Clock::now() - start).count()
+                  << " free_MiB=" << free_bytes / (1024 * 1024) << std::endl;
+        if (oracle) {
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                session.decode(prompt[i]);
+                session.copy_logits(logits);
+                if (session.greedy_token() != std::max_element(logits.begin(), logits.end()) - logits.begin())
+                    throw std::runtime_error("GPU greedy reduction disagrees with host");
+                compare(logits, std::filesystem::path(argv[4]) / (std::to_string(i) + "-result_output.f32"), i);
+            }
+        } else {
+            const auto prefill_start = Clock::now();
+            session.prefill(prompt);
+            int token = session.greedy_token();
+            const auto prefill_end = Clock::now();
+            std::vector<int> output;
+            for (int i = 0; i < new_tokens; ++i) {
+                output.push_back(token);
+                if (i + 1 < new_tokens) {
+                    session.decode(token);
+                    token = session.greedy_token();
+                }
+            }
+            const auto decode_end = Clock::now();
+            for (int token : output) std::cout << token << '\n';
+            const auto pp = std::chrono::duration<double>(prefill_end - prefill_start).count();
+            const auto tg = std::chrono::duration<double>(decode_end - prefill_end).count();
+            std::cerr << "prompt_tokens=" << prompt.size() << " prefill_tps=" << prompt.size() / pp
+                      << " generated_tokens=" << output.size() << " decode_tps="
+                      << (new_tokens > 1 ? (new_tokens - 1) / tg : 0.0) << '\n';
+        }
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

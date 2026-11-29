@@ -1,5 +1,8 @@
 #include "strata/gigachat4/dense_recurrent.cuh"
 #include "strata/gigachat4/model.hpp"
+#include "strata/gigachat4/moe.cuh"
+#include "strata/gigachat4/sparse_mla.cuh"
+#include "strata/gigachat4/sparse_projection.cuh"
 #include "strata/quant/dequant.hpp"
 
 #include <array>
@@ -41,7 +44,7 @@ Row read_row(const std::filesystem::path& path) {
     return r;
 }
 
-void compare(const Row& actual, const Row& expected, size_t index) {
+void compare(const Row& actual, const Row& expected, const char* label, size_t index) {
     double error = 0.0, signal = 0.0, dot = 0.0, power = 0.0;
     for (size_t i = 0; i < actual.size(); ++i) {
         const double a = actual[i], b = expected[i];
@@ -53,15 +56,15 @@ void compare(const Row& actual, const Row& expected, size_t index) {
     }
     const double nrmse = std::sqrt(error / signal);
     const double cosine = dot / std::sqrt(signal * power);
-    std::printf("token %zu: block 0 relative RMS error %.5f, cosine %.6f\n", index, nrmse, cosine);
+    std::printf("token %zu: %s relative RMS error %.5f, cosine %.6f\n", index, label, nrmse, cosine);
     if (!std::isfinite(nrmse) || nrmse > 0.04) throw std::runtime_error("Block output differs from CPU reference");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: strata-gigachat4-block-check MODEL.gguf LLAMA_REFERENCE_DIR\n");
+    if (argc < 3 || argc > 5) {
+        std::fprintf(stderr, "usage: strata-gigachat4-block-check MODEL.gguf LLAMA_REFERENCE_DIR [LLAMA_MLA_REFERENCE_DIR [LLAMA_MOE_REFERENCE_DIR]]\n");
         return 2;
     }
     try {
@@ -88,7 +91,32 @@ int main(int argc, char** argv) {
             check(cudaMemcpyAsync(row.data(), runner.device, sizeof(row), cudaMemcpyDeviceToHost, runner.stream));
             check(cudaStreamSynchronize(runner.stream));
             const auto path = std::filesystem::path(argv[2]) / (std::to_string(i) + "-l_out-0.f32");
-            compare(row, read_row(path), i);
+            compare(row, read_row(path), "block 0", i);
+        }
+        if (argc >= 4) {
+            strata::gigachat4::SparseMlaWorkspace workspace(16, runner.stream);
+            strata::gigachat4::SparseAttention attention(file, 3, 16, runner.stream);
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                const auto prefix = std::filesystem::path(argv[3]) / (std::to_string(i) + "-");
+                auto row = read_row(prefix.string() + "attn_norm-3.f32");
+                check(cudaMemcpyAsync(runner.device, row.data(), sizeof(row), cudaMemcpyHostToDevice, runner.stream));
+                attention.step(workspace, runner.device, runner.device);
+                check(cudaMemcpyAsync(row.data(), runner.device, sizeof(row), cudaMemcpyDeviceToHost, runner.stream));
+                check(cudaStreamSynchronize(runner.stream));
+                compare(row, read_row(prefix.string() + "attn_out-3.f32"), "sparse attention 3", i);
+            }
+        }
+        if (argc == 5) {
+            strata::gigachat4::MoeFeedForward moe(file, 3, runner.stream);
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                const auto prefix = std::filesystem::path(argv[4]) / (std::to_string(i) + "-");
+                auto row = read_row(prefix.string() + "ffn_norm-3.f32");
+                check(cudaMemcpyAsync(runner.device, row.data(), sizeof(row), cudaMemcpyHostToDevice, runner.stream));
+                moe.step(runner.device, runner.device);
+                check(cudaMemcpyAsync(row.data(), runner.device, sizeof(row), cudaMemcpyDeviceToHost, runner.stream));
+                check(cudaStreamSynchronize(runner.stream));
+                compare(row, read_row(prefix.string() + "ffn_out-3.f32"), "MoE 3", i);
+            }
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

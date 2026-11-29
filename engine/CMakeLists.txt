@@ -932,11 +932,15 @@ if(STRATA_ENABLE_CUDA AND TARGET strata_quant)
   target_link_libraries(strata_gigachat4_mla PUBLIC CUDA::cudart CUDA::cublas)
   add_executable(strata-gigachat4-mla-check EXCLUDE_FROM_ALL src/gigachat4/sparse_mla_check.cpp)
   target_link_libraries(strata-gigachat4-mla-check PRIVATE strata_gigachat4_mla)
-  add_library(strata_gigachat4_dense STATIC EXCLUDE_FROM_ALL src/gigachat4/dense_recurrent.cu)
-  set_target_properties(strata_gigachat4_dense PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
-  target_link_libraries(strata_gigachat4_dense PUBLIC strata_gigachat4_cuda strata_kernels)
+  add_library(strata_gigachat4_engine STATIC EXCLUDE_FROM_ALL
+    src/gigachat4/dense_recurrent.cu src/gigachat4/sparse_projection.cu
+    src/gigachat4/moe.cu src/gigachat4/session.cu)
+  set_target_properties(strata_gigachat4_engine PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+  target_link_libraries(strata_gigachat4_engine PUBLIC strata_gigachat4_cuda strata_gigachat4_mla strata_kernels strata_quant)
   add_executable(strata-gigachat4-block-check EXCLUDE_FROM_ALL src/gigachat4/block_check.cpp src/gigachat4/model.cpp)
-  target_link_libraries(strata-gigachat4-block-check PRIVATE strata_artifact strata_quant strata_gigachat4_dense)
+  target_link_libraries(strata-gigachat4-block-check PRIVATE strata_artifact strata_quant strata_gigachat4_engine)
+  add_executable(strata-gigachat4-generate EXCLUDE_FROM_ALL src/gigachat4/generate.cpp src/gigachat4/model.cpp)
+  target_link_libraries(strata-gigachat4-generate PRIVATE strata_artifact strata_gigachat4_engine)
 endif()
 
 # CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip

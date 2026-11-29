@@ -613,16 +613,23 @@ __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
 
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
-template<bool SmallK>
+template<bool SmallK, bool Indexed = false>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) {
+                                        float* __restrict__ y, int n_in, int n_out,
+                                        const int32_t* ids = nullptr, bool per_slot_input = false) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / QK;
+    if constexpr (Indexed) {
+        const size_t slot = blockIdx.y;
+        w += static_cast<size_t>(ids[slot]) * n_out * blocks_per_row;
+        if (per_slot_input) x += slot * (n_in / Q8K);
+        y += slot * n_out;
+    }
     float tmp[ROWS] = {};
     for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * (QK / Q8K);
@@ -748,16 +755,23 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
 }
 
 // Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
-template<bool SmallK>
+template<bool SmallK, bool Indexed = false>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) {
+                                        float* __restrict__ y, int n_in, int n_out,
+                                        const int32_t* ids = nullptr, bool per_slot_input = false) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
+    if constexpr (Indexed) {
+        const size_t slot = blockIdx.y;
+        w += static_cast<size_t>(ids[slot]) * n_out * blocks_per_row;
+        if (per_slot_input) x += slot * (n_in / Q8K);
+        y += slot * n_out;
+    }
     float tmp[ROWS] = {};
     for (int kbx = tid / 32; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * 8;
@@ -3638,6 +3652,40 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q6_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+
+#if !defined(__HIPCC__)
+void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1, float* y,
+                               const int32_t* ids, int n_in, int n_out, int slots,
+                               bool per_slot_input, void* stream) {
+    validate_shape(n_in, 1, QK);
+    if (n_out <= 0 || slots <= 0 || slots > 65535 || (type != 12 && type != 14))
+        throw std::invalid_argument("Invalid indexed Q4_K/Q6_K MMVQ dimensions or type");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_pointer(ids);
+    validate_stream(stream);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 threads(WARP, WARPS);
+    const dim3 small_grid((unsigned(n_out) + WARPS - 1) / WARPS, slots);
+    const dim3 large_grid(n_out, slots);
+    if (type == 12) {
+        const auto* w = static_cast<const Q4KBlock*>(weights);
+        if (n_in / QK < WARPS * WARP / 16)
+            native_q4_k_mmvq_kernel<true, true><<<small_grid, threads, 0, s>>>(w, x, y, n_in, n_out, ids, per_slot_input);
+        else
+            native_q4_k_mmvq_kernel<false, true><<<large_grid, threads, 0, s>>>(w, x, y, n_in, n_out, ids, per_slot_input);
+    } else {
+        const auto* w = static_cast<const Q6KBlock*>(weights);
+        if (n_in / QK < WARPS * WARP / 32)
+            native_q6_k_mmvq_kernel<true, true><<<small_grid, threads, 0, s>>>(w, x, y, n_in, n_out, ids, per_slot_input);
+        else
+            native_q6_k_mmvq_kernel<false, true><<<large_grid, threads, 0, s>>>(w, x, y, n_in, n_out, ids, per_slot_input);
+    }
+    launch_check();
+}
+#endif
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
