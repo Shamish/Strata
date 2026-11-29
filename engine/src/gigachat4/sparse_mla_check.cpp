@@ -121,6 +121,7 @@ void verify(int count) {
 int main() {
     try {
         verify(17);
+        verify(1025);
         verify(2176);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
