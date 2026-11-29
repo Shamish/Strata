@@ -85,7 +85,7 @@ struct RoutedBlock {
     RoutedBlock(const GgufFile& f, int layer, LayerKind kind, int ctx, cudaStream_t stream)
         : prefix("blk." + std::to_string(layer) + "."),
           attn_norm(f, prefix + "attn_norm"), attn_post(f, prefix + "post_attention_norm"),
-          ffn_norm(f, prefix + "ffn_norm"), ffn_post(f, prefix + "post_ffw_norm"), moe(f, layer, stream) {
+          ffn_norm(f, prefix + "ffn_norm"), ffn_post(f, prefix + "post_ffw_norm"), moe(f, layer) {
         switch (kind) {
         case LayerKind::recurrent: recurrent = std::make_unique<RecurrentAttention>(f, layer, stream); break;
         case LayerKind::sparse: sparse = std::make_unique<SparseAttention>(f, layer, ctx, stream); break;
@@ -93,7 +93,7 @@ struct RoutedBlock {
         }
     }
 
-    void step(SparseMlaWorkspace& workspace, float* row, float* a, float* b, float eps,
+    void step(SparseMlaWorkspace& workspace, MoeWorkspace& moe_workspace, float* row, float* a, float* b, float eps,
               cudaStream_t stream, int rows, bool capture) {
         const int n = rows * hidden_width;
         const auto add = [&](const float* x) {
@@ -106,7 +106,7 @@ struct RoutedBlock {
         attn_post.apply(b, a, eps, stream, rows);
         add(a);
         ffn_norm.apply(row, a, eps, stream, rows);
-        moe.step(a, b, rows);
+        moe.step(moe_workspace, a, b, rows);
         ffn_post.apply(b, a, eps, stream, rows);
         add(a);
     }
@@ -135,6 +135,7 @@ struct CudaSession::Impl {
     cudaStream_t stream;
     float eps, limit;
     SparseMlaWorkspace workspace;
+    MoeWorkspace moe_workspace;
     DenseRecurrentBlock first;
     std::vector<std::unique_ptr<RoutedBlock>> layers;
     Norm output_norm;
@@ -149,7 +150,7 @@ struct CudaSession::Impl {
 
     Impl(const GgufFile& f, int ctx, cudaStream_t s, bool enable_mtp, int batch)
         : layout(load_layout(f)), capacity(ctx), prefill_batch(batch), stream(s), eps(detail::epsilon(f)), limit(read_logit_limit(f)),
-          workspace(ctx, s), first(f, s), output_norm(f, "output_norm"), embedding(f, "token_embd.weight"),
+          workspace(ctx, s), moe_workspace(s), first(f, s), output_norm(f, "output_norm"), embedding(f, "token_embd.weight"),
           quantized(kernels::native_q8_1_bytes(hidden_width, enable_mtp ? speculative_rows : 1)),
           logits(layout.vocabulary * (enable_mtp ? speculative_rows : 1) * sizeof(float)),
           winners(((layout.vocabulary + threads - 1) / threads) * (enable_mtp ? speculative_rows : 1) * sizeof(BestToken)),
@@ -185,7 +186,7 @@ struct CudaSession::Impl {
                                ids, rows, hidden_width, row.floats(), stream);
         first.step(row.floats(), row.floats(), rows, capture);
         for (const auto& layer : layers)
-            layer->step(workspace, row.floats(), a.floats(), b.floats(), eps, stream, rows, capture);
+            layer->step(workspace, moe_workspace, row.floats(), a.floats(), b.floats(), eps, stream, rows, capture);
         position += rows;
     }
 

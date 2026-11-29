@@ -107,12 +107,13 @@ int main(int argc, char** argv) {
             }
         }
         if (argc == 5) {
-            strata::gigachat4::MoeFeedForward moe(file, 3, runner.stream);
+            strata::gigachat4::MoeWorkspace workspace(runner.stream);
+            strata::gigachat4::MoeFeedForward moe(file, 3);
             for (size_t i = 0; i < tokens.size(); ++i) {
                 const auto prefix = std::filesystem::path(argv[4]) / (std::to_string(i) + "-");
                 auto row = read_row(prefix.string() + "ffn_norm-3.f32");
                 check(cudaMemcpyAsync(runner.device, row.data(), sizeof(row), cudaMemcpyHostToDevice, runner.stream));
-                moe.step(runner.device, runner.device);
+                moe.step(workspace, runner.device, runner.device);
                 check(cudaMemcpyAsync(row.data(), runner.device, sizeof(row), cudaMemcpyDeviceToHost, runner.stream));
                 check(cudaStreamSynchronize(runner.stream));
                 compare(row, read_row(prefix.string() + "ffn_out-3.f32"), "MoE 3", i);

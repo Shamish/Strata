@@ -147,12 +147,9 @@ __global__ void group_experts(const int32_t* ids, int slots, kernels::IndexedExp
 
 }  // namespace
 
-struct MoeFeedForward::Impl {
-    std::string prefix;
+struct MoeWorkspace::Impl {
     cudaStream_t stream;
     Blas blas;
-    float expert_clamp, shared_clamp, weight_scale;
-    Weight router, bias, gate, up, down, shared_gate, shared_up, shared_down;
 
     Buffer quantized{max_prefill_rows * std::max(kernels::native_q8_1_bytes(embedding),
                                               kernels::native_q8_1_bytes(expert_width, selected))};
@@ -162,8 +159,16 @@ struct MoeFeedForward::Impl {
     Buffer routed_down{embedding * selected * max_prefill_rows * sizeof(float)};
     Buffer shared_a{expert_width * max_prefill_rows * sizeof(float)}, shared_b{expert_width * max_prefill_rows * sizeof(float)}, shared_out{embedding * max_prefill_rows * sizeof(float)};
 
-    Impl(const GgufFile& f, int layer, cudaStream_t s)
-        : prefix(prefix_for(layer)), stream(s), blas(s),
+    explicit Impl(cudaStream_t s) : stream(s), blas(s) {}
+};
+
+struct MoeFeedForward::Impl {
+    std::string prefix;
+    float expert_clamp, shared_clamp, weight_scale;
+    Weight router, bias, gate, up, down, shared_gate, shared_up, shared_down;
+
+    Impl(const GgufFile& f, int layer)
+        : prefix(prefix_for(layer)),
           expert_clamp(clamp_value(f, "gigachat4.swiglu_clamp_exp", layer)),
           shared_clamp(clamp_value(f, "gigachat4.swiglu_clamp_shexp", layer)),
           weight_scale(routing_scale(f)), router(f, prefix + "ffn_gate_inp.weight"), bias(f, prefix + "exp_probs_b.bias"),
@@ -175,65 +180,71 @@ struct MoeFeedForward::Impl {
             throw std::runtime_error("Unsupported GigaChat4 MoE tensor quantization");
     }
 
-    void project_routed(const Weight& weight, Buffer& output, int slots, int slots_per_input, bool grouped) {
+    void project_routed(MoeWorkspace::Impl& scratch, const Weight& weight, Buffer& output, int slots, int slots_per_input, bool grouped) {
+        const auto stream = scratch.stream;
         if (grouped) {
-            kernels::native_mmvq_q4_q6_grouped(weight.type, weight.storage.data(), quantized.data(), output.floats(),
-                groups.as<kernels::IndexedExpertGroup>(), group_count.as<int32_t>(), weight.width, weight.rows,
+            kernels::native_mmvq_q4_q6_grouped(weight.type, weight.storage.data(), scratch.quantized.data(), output.floats(),
+                scratch.groups.as<kernels::IndexedExpertGroup>(), scratch.group_count.as<int32_t>(), weight.width, weight.rows,
                 slots, slots_per_input, stream);
         } else {
-            kernels::native_mmvq_q4_q6_indexed(weight.type, weight.storage.data(), quantized.data(), output.floats(),
-                ids.as<int32_t>(), weight.width, weight.rows, slots, slots_per_input, stream);
+            kernels::native_mmvq_q4_q6_indexed(weight.type, weight.storage.data(), scratch.quantized.data(), output.floats(),
+                scratch.ids.as<int32_t>(), weight.width, weight.rows, slots, slots_per_input, stream);
         }
     }
 
-    void step(const float* input, float* output, int rows) {
+    void step(MoeWorkspace::Impl& scratch, const float* input, float* output, int rows) {
         if (rows <= 0 || rows > max_prefill_rows) throw std::runtime_error("Invalid GigaChat4 MoE batch");
+        const auto stream = scratch.stream;
         constexpr float alpha = 1.0f, beta = 0.0f;
         // Use the decode accumulator for routing. Small score differences can change the selected experts.
         for (int row = 0; row < rows; ++row) {
-            check_blas(cublasSgemv(blas.handle, CUBLAS_OP_T, embedding, expert_count,
+            check_blas(cublasSgemv(scratch.blas.handle, CUBLAS_OP_T, embedding, expert_count,
                 &alpha, router.storage.floats(), embedding, input + row * embedding, 1,
-                &beta, logits.floats() + row * expert_count, 1));
+                &beta, scratch.logits.floats() + row * expert_count, 1));
         }
-        route<<<rows, route_threads, 0, stream>>>(logits.floats(), bias.storage.floats(), ids.as<int32_t>(),
-                                            weights.floats(), weight_scale);
+        route<<<rows, route_threads, 0, stream>>>(scratch.logits.floats(), bias.storage.floats(), scratch.ids.as<int32_t>(),
+                                            scratch.weights.floats(), weight_scale);
         check(cudaGetLastError());
 
-        kernels::native_quantize_q8_1_batch(input, quantized.data(), embedding, rows, stream);
+        kernels::native_quantize_q8_1_batch(input, scratch.quantized.data(), embedding, rows, stream);
         const int slots = selected * rows;
         const bool grouped = rows > max_mtp_drafts + 1 && gate.type == 12 && up.type == 12;
         if (grouped) {
-            group_experts<<<1, threads, 0, stream>>>(ids.as<int32_t>(), slots,
-                groups.as<kernels::IndexedExpertGroup>(), group_count.as<int32_t>());
+            group_experts<<<1, threads, 0, stream>>>(scratch.ids.as<int32_t>(), slots,
+                scratch.groups.as<kernels::IndexedExpertGroup>(), scratch.group_count.as<int32_t>());
             check(cudaGetLastError());
         }
-        project_routed(gate, routed_gate, slots, selected, grouped);
-        project_routed(up, routed_up, slots, selected, grouped);
-        shared_gate.project(quantized.data(), shared_a.floats(), stream, rows);
-        shared_up.project(quantized.data(), shared_b.floats(), stream, rows);
+        project_routed(scratch, gate, scratch.routed_gate, slots, selected, grouped);
+        project_routed(scratch, up, scratch.routed_up, slots, selected, grouped);
+        shared_gate.project(scratch.quantized.data(), scratch.shared_a.floats(), stream, rows);
+        shared_up.project(scratch.quantized.data(), scratch.shared_b.floats(), stream, rows);
 
         const int routed_values = expert_width * slots;
         detail::clamped_swiglu<<<routed_values / threads, threads, 0, stream>>>(
-            routed_gate.floats(), routed_up.floats(), expert_clamp, routed_values);
+            scratch.routed_gate.floats(), scratch.routed_up.floats(), expert_clamp, routed_values);
         check(cudaGetLastError());
-        kernels::native_quantize_q8_1_batch(routed_gate.floats(), quantized.data(), expert_width, slots, stream);
-        project_routed(down, routed_down, slots, 1, grouped);
+        kernels::native_quantize_q8_1_batch(scratch.routed_gate.floats(), scratch.quantized.data(), expert_width, slots, stream);
+        project_routed(scratch, down, scratch.routed_down, slots, 1, grouped);
 
         const int shared_values = expert_width * rows;
         detail::clamped_swiglu<<<shared_values / threads, threads, 0, stream>>>(
-            shared_a.floats(), shared_b.floats(), shared_clamp, shared_values);
+            scratch.shared_a.floats(), scratch.shared_b.floats(), shared_clamp, shared_values);
         check(cudaGetLastError());
-        kernels::native_quantize_q8_1_batch(shared_a.floats(), quantized.data(), expert_width, rows, stream);
-        shared_down.project(quantized.data(), shared_out.floats(), stream, rows);
+        kernels::native_quantize_q8_1_batch(scratch.shared_a.floats(), scratch.quantized.data(), expert_width, rows, stream);
+        shared_down.project(scratch.quantized.data(), scratch.shared_out.floats(), stream, rows);
 
-        kernels::native_moe_combine_multi(routed_down.floats(), weights.floats(), shared_out.floats(),
+        kernels::native_moe_combine_multi(scratch.routed_down.floats(), scratch.weights.floats(), scratch.shared_out.floats(),
                                          output, embedding, selected, rows, stream);
     }
 };
 
-MoeFeedForward::MoeFeedForward(const GgufFile& f, int layer, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(f, layer, stream)) {}
+MoeWorkspace::MoeWorkspace(cudaStream_t stream) : impl_(std::make_unique<Impl>(stream)) {}
+MoeWorkspace::~MoeWorkspace() = default;
+
+MoeFeedForward::MoeFeedForward(const GgufFile& f, int layer) : impl_(std::make_unique<Impl>(f, layer)) {}
 MoeFeedForward::~MoeFeedForward() = default;
-void MoeFeedForward::step(const float* input, float* output, int rows) { impl_->step(input, output, rows); }
+void MoeFeedForward::step(MoeWorkspace& workspace, const float* input, float* output, int rows) {
+    impl_->step(*workspace.impl_, input, output, rows);
+}
 
 }  // namespace strata::gigachat4
