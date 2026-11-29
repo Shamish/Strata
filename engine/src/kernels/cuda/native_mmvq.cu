@@ -800,6 +800,43 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     }
 }
 
+#if !defined(__HIPCC__)
+// One physical warp owns an output row. Its lanes visit the same four virtual
+// warps as the reference, in the same accumulation order, without a CTA barrier.
+template<class Block, int KBlocks>
+__global__ void indexed_mmvq_warp(const Block* __restrict__ weights, const Q81Block* __restrict__ inputs,
+                                  float* __restrict__ output, const int32_t* ids,
+                                  int n_out, int slots_per_input) {
+    constexpr bool q4 = std::is_same_v<Block, Q4KBlock>;
+    constexpr int blocks_per_warp = q4 ? 2 : 1;
+    constexpr int lanes_per_block = WARP / blocks_per_warp;
+    constexpr int block_step = WARPS * blocks_per_warp;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n_out) return;
+    const size_t slot = blockIdx.y;
+    const int lane = threadIdx.x;
+    const auto* w = weights + (static_cast<size_t>(ids[slot]) * n_out + row) * KBlocks;
+    const auto* x = inputs + (slot / slots_per_input) * KBlocks * (QK / Q8K);
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int virtual_warp = 0; virtual_warp < WARPS; ++virtual_warp) {
+        float partial = 0.0f;
+#pragma unroll
+        for (int k = virtual_warp * blocks_per_warp; k < KBlocks; k += block_step) {
+            const int block = k + lane / lanes_per_block;
+            if (block < KBlocks) {
+                if constexpr (q4) partial += q4_q8_dot(w + block, x + block * (QK / Q8K), 2 * (lane % lanes_per_block));
+                else partial += q6_q8_dot(w + block, x + block * (QK / Q8K), lane);
+            }
+        }
+        sum = virtual_warp == 0 ? partial : sum + partial;
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) output[slot * n_out + row] = sum;
+}
+#endif
+
 // The four 32-element formats use native two-byte loads and VDR=2. The affine
 // Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
 // as the pinned CUDA dot does; a signed-integer code substitution would differ.
@@ -3674,6 +3711,25 @@ void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1
     validate_stream(stream);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    constexpr int warp_rows = 8;
+    const dim3 warp_threads(WARP, warp_rows);
+    const dim3 warp_grid((unsigned(n_out) + warp_rows - 1) / warp_rows, slots);
+    if (type == 12 && n_in == 2560) {
+        indexed_mmvq_warp<Q4KBlock, 10><<<warp_grid, warp_threads, 0, s>>>(
+            static_cast<const Q4KBlock*>(weights), x, y, ids, n_out, slots_per_input);
+        launch_check();
+        return;
+    }
+    if (n_in == 768) {
+        if (type == 12)
+            indexed_mmvq_warp<Q4KBlock, 3><<<warp_grid, warp_threads, 0, s>>>(
+                static_cast<const Q4KBlock*>(weights), x, y, ids, n_out, slots_per_input);
+        else
+            indexed_mmvq_warp<Q6KBlock, 3><<<warp_grid, warp_threads, 0, s>>>(
+                static_cast<const Q6KBlock*>(weights), x, y, ids, n_out, slots_per_input);
+        launch_check();
+        return;
+    }
     const dim3 threads(WARP, WARPS);
     const dim3 small_grid((unsigned(n_out) + WARPS - 1) / WARPS, slots);
     const dim3 large_grid(n_out, slots);
