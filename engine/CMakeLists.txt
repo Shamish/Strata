@@ -947,6 +947,9 @@ if(STRATA_ENABLE_CUDA AND TARGET strata_quant)
   target_link_libraries(strata-gigachat4-mtp-check PRIVATE strata_artifact strata_gigachat4_engine)
   add_executable(strata-gigachat4-generate EXCLUDE_FROM_ALL src/gigachat4/generate.cpp src/gigachat4/model.cpp)
   target_link_libraries(strata-gigachat4-generate PRIVATE strata_artifact strata_gigachat4_engine)
+  find_package(Threads REQUIRED)
+  add_executable(strata-gigachat4 EXCLUDE_FROM_ALL src/gigachat4/serve.cpp src/gigachat4/model.cpp)
+  target_link_libraries(strata-gigachat4 PRIVATE strata_artifact strata_gigachat4_engine Threads::Threads)
 endif()
 
 # CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip

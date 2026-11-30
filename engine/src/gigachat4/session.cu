@@ -313,6 +313,20 @@ struct CudaSession::Impl {
         return id;
     }
 
+    void reset() {
+        first.reset();
+        for (auto& layer : layers) {
+            if (layer->recurrent) layer->recurrent->reset();
+            else layer->sparse->rewind(0);
+        }
+        if (mtp) {
+            mtp->draft.rewind(0);
+            check(cudaMemsetAsync(mtp->previous.data(), 0, hidden_width * sizeof(float), stream));
+        }
+        position = 0;
+        logits_available = false;
+    }
+
     void prefill(std::span<const int> ids, bool with_logits) {
         if (ids.empty() || ids.size() > static_cast<size_t>(capacity - position))
             throw std::runtime_error("GigaChat4 input exceeds the available context or is empty");
@@ -332,6 +346,7 @@ CudaSession::~CudaSession() = default;
 
 void CudaSession::prefill(std::span<const int> tokens) { impl_->prefill(tokens, true); }
 void CudaSession::prefill_context(std::span<const int> tokens) { impl_->prefill(tokens, false); }
+void CudaSession::reset() { impl_->reset(); }
 void CudaSession::decode(int token) { prefill({&token, 1}); }
 
 int CudaSession::greedy_token() const { return impl_->greedy(); }

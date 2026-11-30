@@ -29,6 +29,7 @@ public:
     // Append context without producing logits. Finish with prefill() before generation.
     void prefill_context(std::span<const int> tokens);
     void decode(int token);
+    void reset();
     void copy_logits(std::span<float> output) const;
     int greedy_token() const;
     // first is the last verified greedy prediction; the remaining tokens are

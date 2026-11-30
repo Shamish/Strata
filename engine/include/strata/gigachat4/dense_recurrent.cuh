@@ -21,6 +21,7 @@ public:
     ~RecurrentAttention();
     void step(const float* input, float* output, int rows = 1, bool capture = false);
     void enable_checkpoints();
+    void reset();
     void restore_after(int rows);
 
 private:
@@ -39,6 +40,7 @@ public:
     ~DenseRecurrentBlock();
     void step(const float* input, float* output, int rows = 1, bool capture = false);
     void enable_checkpoints();
+    void reset();
     void restore_after(int rows);
 
 private:

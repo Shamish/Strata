@@ -68,6 +68,11 @@ struct RecurrentAttention::Impl {
           alpha_w(f, prefix + "ssm_alpha.weight"), beta_w(f, prefix + "ssm_beta.weight"),
           conv_w(f, prefix + "ssm_conv1d.weight"), dt(f, prefix + "ssm_dt.bias"),
           a(f, prefix + "ssm_a"), gamma(f, prefix + "ssm_norm.weight"), attn_out(f, prefix + "ssm_out.weight") {
+        reset();
+    }
+
+    void reset() {
+        captured = 0;
         check(cudaMemsetAsync(history.data(), 0, history_floats * sizeof(float), stream));
         check(cudaMemsetAsync(state.data(), 0, state_floats * sizeof(float), stream));
     }
@@ -133,6 +138,7 @@ RecurrentAttention::RecurrentAttention(const GgufFile& f, int layer, cudaStream_
     : impl_(std::make_unique<Impl>(f, layer, stream, batch_rows)) {}
 RecurrentAttention::~RecurrentAttention() = default;
 void RecurrentAttention::step(const float* input, float* output, int rows, bool capture) { impl_->step(input, output, rows, capture); }
+void RecurrentAttention::reset() { impl_->reset(); }
 void RecurrentAttention::enable_checkpoints() { impl_->enable_checkpoints(); }
 void RecurrentAttention::restore_after(int rows) { impl_->restore_after(rows); }
 
@@ -175,6 +181,7 @@ DenseRecurrentBlock::DenseRecurrentBlock(const GgufFile& file, cudaStream_t stre
     : impl_(std::make_unique<Impl>(file, stream, batch_rows)) {}
 DenseRecurrentBlock::~DenseRecurrentBlock() = default;
 void DenseRecurrentBlock::step(const float* input, float* output, int rows, bool capture) { impl_->step(input, output, rows, capture); }
+void DenseRecurrentBlock::reset() { impl_->attention.reset(); }
 void DenseRecurrentBlock::enable_checkpoints() { impl_->attention.enable_checkpoints(); }
 void DenseRecurrentBlock::restore_after(int rows) { impl_->attention.restore_after(rows); }
 

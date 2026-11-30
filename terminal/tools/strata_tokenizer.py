@@ -143,8 +143,8 @@ def pre_tokenizer_kind(pre) -> str | None:
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p == "qwen35":
         return "qwen35"
-    if p == "qwen2":
-        return "qwen2"
+    if p in ("qwen2", "gigachat4"):
+        return p
     if p.startswith("deepseek"):
         return "deepseek3"
     if p in O200K_PRES:
@@ -183,7 +183,7 @@ class Tokenizer:
         if pre_tokenizer_kind(pre) == "deepseek3":
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
-        elif pre_tokenizer_kind(pre) == "o200k":
+        elif pre_tokenizer_kind(pre) in ("o200k", "gigachat4"):
             self._re = regex.compile(O200K_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "qwen2":
@@ -579,7 +579,8 @@ def extract(gguf_path, out_dir) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
-    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
+    kind = pre_tokenizer_kind(tk.pre)
+    is_o200k_pattern = kind in ("o200k", "gigachat4")
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -590,8 +591,8 @@ def extract(gguf_path, out_dir) -> dict:
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        "pre_pattern": O200K_PATTERN if is_o200k_pattern else QWEN35_PATTERN,
+        "pre_pattern_source": str(kind) if is_o200k_pattern else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
@@ -613,7 +614,7 @@ def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, i
     out.mkdir(parents=True, exist_ok=True)
     src = pathlib.Path(model_dir)
     tk = Tokenizer.from_hf(src / "tokenizer.json", pre, special_ids or {})
-    is_o200k = pre_tokenizer_kind(pre) == "o200k"
+    is_o200k = pre_tokenizer_kind(pre) in ("o200k", "gigachat4")
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
