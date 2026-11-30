@@ -26,6 +26,8 @@ public:
     ~CudaSession();
 
     void prefill(std::span<const int> tokens);
+    // Append context without producing logits. Finish with prefill() before generation.
+    void prefill_context(std::span<const int> tokens);
     void decode(int token);
     void copy_logits(std::span<float> output) const;
     int greedy_token() const;

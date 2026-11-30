@@ -308,7 +308,7 @@ struct CudaSession::Impl {
         return id;
     }
 
-    void prefill(std::span<const int> ids) {
+    void prefill(std::span<const int> ids, bool with_logits) {
         if (ids.empty() || ids.size() > static_cast<size_t>(capacity - position))
             throw std::runtime_error("GigaChat4 input exceeds the available context or is empty");
         for (int id : ids) {
@@ -316,7 +316,7 @@ struct CudaSession::Impl {
         }
         for (size_t i = 0; i < ids.size(); i += prefill_batch) {
             const auto count = std::min<size_t>(prefill_batch, ids.size() - i);
-            step(ids.subspan(i, count), i + count == ids.size());
+            step(ids.subspan(i, count), with_logits && i + count == ids.size());
         }
     }
 };
@@ -325,7 +325,8 @@ CudaSession::CudaSession(const GgufFile& f, int ctx, cudaStream_t s, bool mtp, i
     : impl_(std::make_unique<Impl>(f, ctx, s, mtp, batch)) {}
 CudaSession::~CudaSession() = default;
 
-void CudaSession::prefill(std::span<const int> tokens) { impl_->prefill(tokens); }
+void CudaSession::prefill(std::span<const int> tokens) { impl_->prefill(tokens, true); }
+void CudaSession::prefill_context(std::span<const int> tokens) { impl_->prefill(tokens, false); }
 void CudaSession::decode(int token) { prefill({&token, 1}); }
 
 int CudaSession::greedy_token() const { return impl_->greedy(); }

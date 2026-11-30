@@ -114,8 +114,14 @@ int main(int argc, char** argv) {
             const std::span<const int> input(prompt);
             for (size_t offset = 0; offset < input.size(); offset += chunk_size) {
                 const size_t count = std::min(chunk_size, input.size() - offset);
-                session.prefill(input.subspan(offset, count));
-                token = session.greedy_token();
+                const auto chunk = input.subspan(offset, count);
+                if (offset + count == input.size()) {
+                    session.prefill(chunk);
+                    token = session.greedy_token();
+                } else {
+                    session.prefill_context(chunk);
+                    check(cudaStreamSynchronize(stream.handle));
+                }
                 if (chunk_size < input.size()) {
                     const auto elapsed = std::chrono::duration<double>(Clock::now() - prefill_start).count();
                     std::cerr << "prefill_progress=" << offset + count << '/' << input.size()
