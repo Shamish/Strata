@@ -121,8 +121,9 @@ struct MtpState {
     Buffer draft_logits;
     Buffer candidates{2 * speculative_rows * sizeof(int32_t)};
 
-    MtpState(const GgufFile& f, int context, int vocabulary, cudaStream_t stream)
-        : draft(f, context, stream), draft_logits(vocabulary * sizeof(float)) {
+    MtpState(const GgufFile& f, int context, int vocabulary, cudaStream_t stream,
+             const Weight& trunk_embedding, const Weight& trunk_head)
+        : draft(f, context, stream, trunk_embedding, trunk_head), draft_logits(vocabulary * sizeof(float)) {
         check(cudaMemsetAsync(previous.data(), 0, hidden_width * sizeof(float), stream));
     }
 };
@@ -165,7 +166,7 @@ struct CudaSession::Impl {
             layers.push_back(std::make_unique<RoutedBlock>(f, i, layout.layers[i], ctx, stream));
         }
         if (enable_mtp) {
-            mtp = std::make_unique<MtpState>(f, ctx, layout.vocabulary, stream);
+            mtp = std::make_unique<MtpState>(f, ctx, layout.vocabulary, stream, embedding, output ? *output : embedding);
             first.enable_checkpoints();
             for (auto& layer : layers) {
                 if (layer->recurrent) layer->recurrent->enable_checkpoints();

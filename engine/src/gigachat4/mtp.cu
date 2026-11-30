@@ -21,10 +21,31 @@ const TensorInfo& draft_weight(const GgufFile& f, const char* primary, const cha
     return detail::tensor(f, secondary);
 }
 
-const TensorInfo& draft_head(const GgufFile& f) {
-    if (const auto* t = f.find("blk.32.nextn.shared_head_head.weight")) return *t;
-    return draft_weight(f, "output.weight", "token_embd.weight");
-}
+struct DraftWeights {
+    std::unique_ptr<Weight> owned_embedding, owned_head;
+    const Weight* embedding;
+    const Weight* head;
+
+    DraftWeights(const GgufFile& f, const Weight* trunk_embedding, const Weight* trunk_head) {
+        const auto* separate_embedding = f.find("blk.32.nextn.embed_tokens.weight");
+        const auto& embedding_tensor = separate_embedding ? *separate_embedding : detail::tensor(f, "token_embd.weight");
+        if (separate_embedding || !trunk_embedding) {
+            owned_embedding = std::make_unique<Weight>(f, embedding_tensor);
+        }
+        embedding = owned_embedding ? owned_embedding.get() : trunk_embedding;
+
+        const auto* separate_head = f.find("blk.32.nextn.shared_head_head.weight");
+        const auto& head_tensor = separate_head ? *separate_head : draft_weight(f, "output.weight", "token_embd.weight");
+        if (&head_tensor == &embedding_tensor) {
+            head = embedding;
+        } else if (!separate_head && trunk_head) {
+            head = trunk_head;
+        } else {
+            owned_head = std::make_unique<Weight>(f, head_tensor);
+            head = owned_head.get();
+        }
+    }
+};
 
 __global__ void concat(const float* left, const float* right, float* dst, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -52,7 +73,8 @@ float read_limit(const GgufFile& f) {
 struct MtpDraft::Impl {
     cudaStream_t stream;
     float eps, limit;
-    Weight embedding, merge, head;
+    DraftWeights weights;
+    Weight merge;
     Norm embedding_norm, hidden_norm, before_attn, after_attn, before_ffn, after_ffn, head_norm;
     SparseAttention attention;
     detail::DenseFeedForward ffn;
@@ -61,17 +83,16 @@ struct MtpDraft::Impl {
         norm{hidden_width * max_prefill_rows * sizeof(float)}, activation{hidden_width * max_prefill_rows * sizeof(float)};
     Buffer quantized{kernels::native_q8_1_bytes(merged_width) * max_prefill_rows};
 
-    Impl(const GgufFile& f, int context, cudaStream_t s)
-        : stream(s), eps(detail::epsilon(f)), limit(read_limit(f)),
-          embedding(f, draft_weight(f, "blk.32.nextn.embed_tokens.weight", "token_embd.weight")),
-          merge(f, "blk.32.nextn.eh_proj.weight"), head(f, draft_head(f)),
+    Impl(const GgufFile& f, int context, cudaStream_t s, const Weight* trunk_embedding, const Weight* trunk_head)
+        : stream(s), eps(detail::epsilon(f)), limit(read_limit(f)), weights(f, trunk_embedding, trunk_head),
+          merge(f, "blk.32.nextn.eh_proj.weight"),
           embedding_norm(f, "blk.32.nextn.enorm"), hidden_norm(f, "blk.32.nextn.hnorm"),
           before_attn(f, "blk.32.attn_norm"), after_attn(f, "blk.32.post_attention_norm"),
           before_ffn(f, "blk.32.ffn_norm"), after_ffn(f, "blk.32.post_ffw_norm"),
           head_norm(f, f.find("blk.32.nextn.shared_head_norm.weight")
                            ? "blk.32.nextn.shared_head_norm" : "output_norm"),
           attention(f, draft_layer, context, s), ffn(f, draft_layer, s) {
-        if (!stream || !kernels::embed_type_supported(embedding.type))
+        if (!stream || !kernels::embed_type_supported(weights.embedding->type))
             throw std::runtime_error("Unsupported GigaChat4 draft stream or embedding");
     }
 
@@ -81,6 +102,7 @@ struct MtpDraft::Impl {
             throw std::runtime_error("Invalid GigaChat4 MTP inputs");
         const int n = hidden_width * rows;
         const int blocks = (n + threads - 1) / threads;
+        const auto& embedding = *weights.embedding;
         kernels::iq_embed_rows(embedding.type, embedding.storage.data(), embedding.bytes / embedding.rows,
                                tokens, rows, hidden_width, e.floats(), stream);
         embedding_norm.apply(e.floats(), e.floats(), eps, stream, rows);
@@ -107,6 +129,7 @@ struct MtpDraft::Impl {
         head_norm.apply(residual.floats(), normalized, eps, stream, rows);
         if (logits) {
             kernels::native_quantize_q8_1_batch(normalized, quantized.data(), hidden_width, rows, stream);
+            const auto& head = *weights.head;
             head.project(quantized.data(), logits, stream, rows);
             const int values = head.rows * rows;
             softcap<<<(values + threads - 1) / threads, threads, 0, stream>>>(logits, values, limit);
@@ -116,7 +139,11 @@ struct MtpDraft::Impl {
 };
 
 MtpDraft::MtpDraft(const GgufFile& f, int context, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(f, context, stream)) {}
+    : impl_(std::make_unique<Impl>(f, context, stream, nullptr, nullptr)) {}
+
+MtpDraft::MtpDraft(const GgufFile& f, int context, cudaStream_t stream, const Weight& trunk_embedding,
+                   const Weight& trunk_head)
+    : impl_(std::make_unique<Impl>(f, context, stream, &trunk_embedding, &trunk_head)) {}
 MtpDraft::~MtpDraft() = default;
 
 void MtpDraft::step(SparseMlaWorkspace& w, const int32_t* tokens, const float* previous,
