@@ -150,7 +150,8 @@ struct CudaSession::Impl {
 
     Impl(const GgufFile& f, int ctx, cudaStream_t s, bool enable_mtp, int batch)
         : layout(load_layout(f)), capacity(ctx), prefill_batch(batch), stream(s), eps(detail::epsilon(f)), limit(read_logit_limit(f)),
-          workspace(ctx, s), moe_workspace(s), first(f, s), output_norm(f, "output_norm"), embedding(f, "token_embd.weight"),
+          workspace(ctx, s, std::max(batch, enable_mtp ? speculative_rows : 1)), moe_workspace(s),
+          first(f, s), output_norm(f, "output_norm"), embedding(f, "token_embd.weight"),
           quantized(kernels::native_q8_1_bytes(hidden_width, enable_mtp ? speculative_rows : 1)),
           logits(layout.vocabulary * (enable_mtp ? speculative_rows : 1) * sizeof(float)),
           winners(((layout.vocabulary + threads - 1) / threads) * (enable_mtp ? speculative_rows : 1) * sizeof(BestToken)),

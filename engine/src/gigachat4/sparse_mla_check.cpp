@@ -114,7 +114,7 @@ void verify(int count) {
     std::printf("causal prefix %d, selected %zu, max absolute error %.3g\n", count, selected.size(), maximum);
 }
 
-void verify_causal_batch() {
+void verify_causal_batch(int query_rows) {
     constexpr int past = indexer_top_k - 3, rows = 8, count = past + rows;
     constexpr float scale = 1.0f / 16.0f;
     constexpr int q_stride = mla_heads * mla_key_width;
@@ -139,7 +139,7 @@ void verify_causal_batch() {
     }
 
     Stream stream;
-    SparseMlaWorkspace workspace(count, stream.handle);
+    SparseMlaWorkspace workspace(count, stream.handle, query_rows);
     Device d_keys(keys, stream.handle), d_ik(index_keys, stream.handle), d_iq(index_query, stream.handle);
     Device d_query(query, stream.handle), d_iw(index_weights, stream.handle);
     std::vector<float> batch(rows * out_stride), independent(batch.size());
@@ -162,7 +162,8 @@ void verify_causal_batch() {
         if (!std::isfinite(error) || error > 1e-6) throw std::runtime_error("CUDA causal MLA batch differs from separate prefixes");
         maximum = std::max(maximum, error);
     }
-    std::printf("causal batch from prefix %d: %d rows, max absolute error %.3g\n", past, rows, maximum);
+    std::printf("causal batch from prefix %d: %d rows, tile %d, max absolute error %.3g\n",
+                past, rows, query_rows, maximum);
 }
 
 }  // namespace
@@ -172,7 +173,7 @@ int main() {
         verify(17);
         verify(1025);
         verify(2176);
-        verify_causal_batch();
+        for (int tile : {1, 4, indexer_query_tile}) verify_causal_batch(tile);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

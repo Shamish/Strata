@@ -11,13 +11,15 @@ inline constexpr int mla_key_width = 576;
 inline constexpr int indexer_heads = 64;
 inline constexpr int indexer_width = 128;
 inline constexpr int indexer_top_k = 2048;
+inline constexpr int indexer_query_tile = 8;
 
 // Single-token MLA with absorbed keys and no expanded value cache. All tensor
 // pointers are on the device. Both cache matrices contain exactly the causal
 // prefix, in order. Q and indexer Q are stored head-major.
 class SparseMlaWorkspace {
 public:
-    SparseMlaWorkspace(int context, cudaStream_t stream);
+    // Larger input batches are split into tiles bounded by query_rows.
+    SparseMlaWorkspace(int context, cudaStream_t stream, int query_rows = indexer_query_tile);
     ~SparseMlaWorkspace();
 
     void attend(const __half* keys, const float* query, const __half* index_keys,

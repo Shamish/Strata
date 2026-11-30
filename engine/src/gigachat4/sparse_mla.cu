@@ -13,7 +13,6 @@ namespace strata::gigachat4 {
 namespace {
 
 constexpr int threads = 256;
-constexpr int index_query_tile = 8;
 constexpr int keys_per_tile = 128;
 constexpr int max_tiles = (indexer_top_k + keys_per_tile - 1) / keys_per_tile;
 constexpr int tile_stride = latent_width + 2;
@@ -168,17 +167,20 @@ __global__ void merge_attention(const float* partial, float* output, int tiles) 
 
 struct SparseMlaWorkspace::Impl {
     int capacity;
+    const int tile_rows;
     cudaStream_t stream;
     Blas blas;
     DeviceArray<float> dots, scores, partial;
     DeviceArray<int> ids;
     std::unique_ptr<SparseTopK> top_k;
 
-    Impl(int context, cudaStream_t s) : capacity(context), stream(s), blas(s) {
+    Impl(int context, cudaStream_t s, int query_rows)
+        : capacity(context), tile_rows(std::min(query_rows, indexer_query_tile)), stream(s), blas(s) {
+        if (tile_rows <= 0) throw std::runtime_error("Invalid GigaChat4 MLA query tile size");
         if (capacity <= 0 || capacity > 1048576) throw std::runtime_error("Invalid GigaChat4 MLA context");
         if (capacity >= split_threshold) partial.allocate(mla_heads * max_tiles * tile_stride);
         if (capacity <= indexer_top_k) return;
-        dots.allocate(static_cast<size_t>(indexer_heads) * capacity * index_query_tile);
+        dots.allocate(static_cast<size_t>(indexer_heads) * capacity * tile_rows);
         scores.allocate(capacity);
         ids.allocate(capacity);
         top_k = std::make_unique<SparseTopK>(capacity, stream);
@@ -213,8 +215,8 @@ struct SparseMlaWorkspace::Impl {
             !std::isfinite(scale) || scale <= 0.0f) {
             throw std::runtime_error("Invalid GigaChat4 MLA batch");
         }
-        for (int offset = 0; offset < rows; offset += index_query_tile) {
-            const int count = std::min(index_query_tile, rows - offset);
+        for (int offset = 0; offset < rows; offset += tile_rows) {
+            const int count = std::min(tile_rows, rows - offset);
             attend_tile(keys, query + offset * mla_heads * mla_key_width, index_keys,
                         index_query + offset * indexer_heads * indexer_width,
                         index_weights + offset * indexer_heads, output + offset * mla_heads * latent_width,
@@ -248,8 +250,8 @@ struct SparseMlaWorkspace::Impl {
     }
 };
 
-SparseMlaWorkspace::SparseMlaWorkspace(int context, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(context, stream)) {}
+SparseMlaWorkspace::SparseMlaWorkspace(int context, cudaStream_t stream, int query_rows)
+    : impl_(std::make_unique<Impl>(context, stream, query_rows)) {}
 SparseMlaWorkspace::~SparseMlaWorkspace() = default;
 
 void SparseMlaWorkspace::attend(const __half* keys, const float* query, const __half* index_keys,
