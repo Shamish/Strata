@@ -156,7 +156,11 @@ ModelLayout load_layout(const GgufFile& file) {
             expect_tensor(file, p + "nextn.eh_proj.weight", {2 * embedding, embedding});
             expect_norm(file, p + "nextn.enorm", embedding);
             expect_norm(file, p + "nextn.hnorm", embedding);
-            expect_norm(file, p + "nextn.shared_head_norm", embedding);
+            const auto head_norm = p + "nextn.shared_head_norm";
+            if (file.find(head_norm + ".weight") || file.find(head_norm + "_gate_up.weight") ||
+                file.find(head_norm + "_gate_down.weight")) {
+                expect_norm(file, head_norm, embedding);
+            }
             if (file.find(p + "nextn.embed_tokens.weight")) {
                 expect_tensor(file, p + "nextn.embed_tokens.weight", {embedding, vocab});
             }
