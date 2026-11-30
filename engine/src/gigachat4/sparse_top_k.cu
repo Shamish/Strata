@@ -17,6 +17,7 @@ constexpr int threads = 256;
 constexpr int bins = 256;
 constexpr int warps = threads / 32;
 constexpr int filter_threshold = 32768;
+static_assert(indexer_top_k < filter_threshold);
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -158,11 +159,13 @@ struct SparseTopK::Impl {
 
     Impl(int size, cudaStream_t s) : capacity(size), stream(s) {
         if (capacity <= indexer_top_k) throw std::runtime_error("Invalid sparse index capacity");
-        sorted_scores.allocate(capacity);
-        sorted_ids.allocate(capacity);
+        // Above the threshold, only the selected indexer_top_k entries are sorted.
+        const int sort_capacity = std::min(capacity, filter_threshold - 1);
+        sorted_scores.allocate(sort_capacity);
+        sorted_ids.allocate(sort_capacity);
         check(cub::DeviceRadixSort::SortPairsDescending(nullptr, sort_bytes,
             static_cast<const float*>(nullptr), sorted_scores.data(), static_cast<const int*>(nullptr),
-            sorted_ids.data(), capacity, 0, 32, stream));
+            sorted_ids.data(), sort_capacity, 0, 32, stream));
         if (capacity >= filter_threshold) {
             selected_scores.allocate(indexer_top_k);
             selected_ids.allocate(indexer_top_k);

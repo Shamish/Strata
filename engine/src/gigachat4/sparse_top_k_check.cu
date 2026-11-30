@@ -46,7 +46,7 @@ float micros(cudaStream_t stream, Launch launch) {
     return ms * 50.0f;
 }
 
-void verify(int n, int mode) {
+void verify(int n, int mode, int capacity = 0) {
     using namespace strata::gigachat4;
     std::vector<float> scores(n);
     std::vector<int> ids(n);
@@ -66,7 +66,7 @@ void verify(int n, int mode) {
     Device<int> raw_ids(n), full_ids(n);
     check(cudaMemcpyAsync(raw_scores.data, scores.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream.handle));
     check(cudaMemcpyAsync(raw_ids.data, ids.data(), n * sizeof(int), cudaMemcpyHostToDevice, stream.handle));
-    SparseTopK top(n, stream.handle);
+    SparseTopK top(std::max(n, capacity), stream.handle);
 
     std::vector<int> selected(indexer_top_k), expected(indexer_top_k);
     size_t bytes = 0;
@@ -97,8 +97,8 @@ void verify(int n, int mode) {
     compare("stable CPU sort", ids);
     const auto full_time = micros(stream.handle, full);
     const auto filtered_time = micros(stream.handle, filtered);
-    std::printf("count=%d distribution=%d full_sort_us=%.2f topk_us=%.2f exact=true\n",
-        n, mode, full_time, filtered_time);
+    std::printf("count=%d capacity=%d distribution=%d full_sort_us=%.2f topk_us=%.2f exact=true\n",
+        n, std::max(n, capacity), mode, full_time, filtered_time);
 }
 
 }  // namespace
@@ -108,6 +108,8 @@ int main() {
         for (int n : {32767, 32768, 65539, 131072, 262144}) {
             for (int pattern = 0; pattern < 4; ++pattern) verify(n, pattern);
         }
+        verify(32767, 0, 327680);
+        verify(327680, 0);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
