@@ -1,5 +1,7 @@
 #include "strata/gigachat4/gated_norm.cuh"
 
+#include <algorithm>
+
 namespace strata::gigachat4 {
 namespace {
 
@@ -87,12 +89,22 @@ __global__ void gate_down(const float* input, const float* scale, const float* d
 cudaError_t gated_norm_cuda(const float* input, const float* scale, const float* up,
                            const float* down, float* output, float* scratch, int width, int rows,
                            float epsilon, cudaStream_t stream) {
-    if ((width != 512 && width != 1536 && width != 2560) || rows <= 0 || rows > 65535 || !(epsilon > 0.0f))
+    if ((width != 512 && width != 1536 && width != 2560) || rows <= 0 || !(epsilon > 0.0f))
         return cudaErrorInvalidValue;
-    rms_and_up<<<dim3(gate_rank, rows), threads, 0, stream>>>(input, scale, up, scratch, width, epsilon);
-    if (const auto error = cudaGetLastError(); error != cudaSuccess) return error;
-    gate_down<<<dim3(width / cols_per_block, rows), threads, 0, stream>>>(input, scale, down, scratch, output, width);
-    return cudaGetLastError();
+    constexpr int max_rows_per_launch = 65535;  // CUDA grid.y limit.
+    for (int first = 0; first < rows;) {
+        const int count = std::min(max_rows_per_launch, rows - first);
+        const auto row_offset = static_cast<size_t>(first) * width;
+        auto* chunk_scratch = scratch + static_cast<size_t>(first) * gated_norm_scratch_floats_per_row;
+        rms_and_up<<<dim3(gate_rank, count), threads, 0, stream>>>(
+            input + row_offset, scale, up, chunk_scratch, width, epsilon);
+        if (const auto error = cudaGetLastError(); error != cudaSuccess) return error;
+        gate_down<<<dim3(width / cols_per_block, count), threads, 0, stream>>>(
+            input + row_offset, scale, down, chunk_scratch, output + row_offset, width);
+        if (const auto error = cudaGetLastError(); error != cudaSuccess) return error;
+        first += count;
+    }
+    return cudaSuccess;
 }
 
 }  // namespace strata::gigachat4

@@ -86,6 +86,38 @@ void compare(const strata::GgufFile& file, const char* prefix, int width) {
     std::printf("%s: width=%d, rows=%d, max absolute error %.3g\n", prefix, width, rows, max_error);
 }
 
+void compare_large_norm() {
+    constexpr int rows = 65537;
+    constexpr int width = 512;
+    constexpr int rank = 16;
+    constexpr float epsilon = 1e-6f;
+    const auto magnitude = [](int row) { return (row % 19 + 1) * 0.0625f; };
+    std::vector<float> input(static_cast<size_t>(rows) * width);
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < width; ++col) {
+            input[static_cast<size_t>(row) * width + col] = col % 2 ? -magnitude(row) : magnitude(row);
+        }
+    }
+
+    DeviceFloats data(input), scale(std::vector<float>(width, 1.0f)), gates(std::vector<float>(rank * width));
+    DeviceFloats scratch(std::vector<float>(rows * strata::gigachat4::gated_norm_scratch_floats_per_row));
+    check(strata::gigachat4::gated_norm_cuda(data.data, scale.data, gates.data, gates.data, data.data,
+                                            scratch.data, width, rows, epsilon, nullptr));
+
+    std::vector<float> output(width);
+    for (int row : {0, 65534, 65535, 65536}) {
+        check(cudaMemcpy(output.data(), data.data + static_cast<size_t>(row) * width,
+                         width * sizeof(float), cudaMemcpyDeviceToHost));
+        const float x = magnitude(row);
+        const float expected = x / std::sqrt(x * x + epsilon);
+        for (int col = 0; col < width; ++col) {
+            const float error = std::abs(output[col] - (col % 2 ? -expected : expected));
+            if (!(error < 2e-6f)) throw std::runtime_error("GigaChat4 large in-place norm differs from reference");
+        }
+    }
+    std::printf("GigaChat4 in-place gated norm: %d rows across grid.y boundary\n", rows);
+}
+
 void compare_recurrence(const strata::GgufFile& file) {
     constexpr int dim = 128;
     constexpr int key_heads = 16;
@@ -235,6 +267,7 @@ int main(int argc, char** argv) {
         compare(file, "blk.3.attn_kv_a_norm", 512);
         compare(file, "blk.3.attn_q_a_norm", 1536);
         compare(file, "blk.0.attn_norm", 2560);
+        compare_large_norm();
         compare_recurrence(file);
         compare_batched_recurrence(file);
     } catch (const std::exception& error) {
