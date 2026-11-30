@@ -3783,7 +3783,7 @@ void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1
                                const int32_t* ids, int n_in, int n_out, int slots,
                                int slots_per_input, void* stream) {
     validate_shape(n_in, 1, QK);
-    if (n_out <= 0 || slots <= 0 || slots > 65535 || (slots_per_input != 1 && slots_per_input != 8) ||
+    if (n_out <= 0 || slots <= 0 || slots > 65535 || slots_per_input <= 0 ||
         slots % slots_per_input != 0 || (type != 12 && type != 14))
         throw std::invalid_argument("Invalid indexed Q4_K/Q6_K MMVQ dimensions or type");
     validate_pointer(weights);
@@ -3793,17 +3793,18 @@ void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1
     validate_stream(stream);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    const bool shifted_input = slots_per_input == 1 || slots_per_input == 8;
     const int input_slot_shift = slots_per_input == 8 ? 3 : 0;
     constexpr int warp_rows = 8;
     const dim3 warp_threads(WARP, warp_rows);
     const dim3 warp_grid((unsigned(n_out) + warp_rows - 1) / warp_rows, slots);
-    if (type == 12 && n_in == 2560) {
+    if (shifted_input && type == 12 && n_in == 2560) {
         indexed_mmvq_warp<Q4KBlock, 10><<<warp_grid, warp_threads, 0, s>>>(
             static_cast<const Q4KBlock*>(weights), x, y, ids, n_out, input_slot_shift);
         launch_check();
         return;
     }
-    if (n_in == 768) {
+    if (shifted_input && n_in == 768) {
         if (type == 12)
             indexed_mmvq_warp<Q4KBlock, 3><<<warp_grid, warp_threads, 0, s>>>(
                 static_cast<const Q4KBlock*>(weights), x, y, ids, n_out, input_slot_shift);
@@ -3831,6 +3832,14 @@ void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1
     }
     launch_check();
 }
+// Retain the original symbol for callers compiled against the bool API.
+void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1, float* y,
+                               const int32_t* ids, int n_in, int n_out, int slots,
+                               bool per_slot_input, void* stream) {
+    native_mmvq_q4_q6_indexed(type, weights, x_q8_1, y, ids, n_in, n_out, slots,
+                              per_slot_input ? 1 : slots, stream);
+}
+
 #endif
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,

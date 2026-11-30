@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -159,10 +161,19 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream);
 // CUDA only. Output rows are packed by slot. ids[slot] on device selects
 // its GGUF matrix. The caller ensures every ID is in range. Q8_1 inputs are
-// packed by input row. Each input row serves 1 or 8 consecutive slots.
+// packed by input row. Each input row serves slots_per_input consecutive
+// slots, where slots_per_input is a positive divisor of slots.
 void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1, float* y,
                                const int32_t* ids, int n_in, int n_out, int slots,
                                int slots_per_input, void* stream);
+// Preserve the original bool mapping without competing with integral slot counts.
+template<class Bool, std::enable_if_t<std::is_same_v<Bool, bool>, int> = 0>
+inline void native_mmvq_q4_q6_indexed(int type, const void* weights, const void* x_q8_1, float* y,
+                                     const int32_t* ids, int n_in, int n_out, int slots,
+                                     Bool per_slot_input, void* stream) {
+    native_mmvq_q4_q6_indexed(type, weights, x_q8_1, y, ids, n_in, n_out, slots,
+                              per_slot_input ? 1 : slots, stream);
+}
 
 inline constexpr int expert_group_slots = 4;
 
