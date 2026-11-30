@@ -11,6 +11,7 @@ namespace strata::gigachat4 {
 class MoeWorkspace {
 public:
     explicit MoeWorkspace(cudaStream_t stream);
+    MoeWorkspace(cudaStream_t stream, int batch_rows);
     ~MoeWorkspace();
 
 private:

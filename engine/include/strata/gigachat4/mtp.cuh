@@ -19,6 +19,8 @@ public:
     // Trunk weights on the same device, kept alive by the session.
     MtpDraft(const GgufFile& file, int context, cudaStream_t stream,
              const detail::Weight& trunk_embedding, const detail::Weight& trunk_head);
+    MtpDraft(const GgufFile& file, int context, cudaStream_t stream,
+             const detail::Weight& trunk_embedding, const detail::Weight& trunk_head, int batch_rows);
     ~MtpDraft();
 
     // hidden and logits are optional outputs. When supplied, they receive the

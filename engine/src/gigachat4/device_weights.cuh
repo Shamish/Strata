@@ -11,6 +11,11 @@ inline void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
+inline int validated_batch_rows(int rows) {
+    if (rows < 1 || rows > max_prefill_rows) throw std::runtime_error("Invalid GigaChat4 workspace batch size");
+    return rows;
+}
+
 class Buffer {
 public:
     explicit Buffer(size_t bytes) { check(cudaMalloc(&data_, bytes)); }
@@ -81,9 +86,10 @@ struct Projection : Weight {
 
 struct Norm {
     Weight scale, up, down;
-    Buffer scratch{max_prefill_rows * gated_norm_scratch_floats_per_row * sizeof(float)};
-    Norm(const GgufFile& f, const std::string& stem)
-        : scale(f, stem + ".weight"), up(f, stem + "_gate_up.weight"), down(f, stem + "_gate_down.weight") {}
+    Buffer scratch;
+    Norm(const GgufFile& f, const std::string& stem, int batch_rows)
+        : scale(f, stem + ".weight"), up(f, stem + "_gate_up.weight"), down(f, stem + "_gate_down.weight"),
+          scratch(batch_rows * gated_norm_scratch_floats_per_row * sizeof(float)) {}
 
     void apply(const float* input, float* output, float epsilon, cudaStream_t stream, int rows = 1) const {
         check(gated_norm_cuda(input, scale.storage.floats(), up.storage.floats(), down.storage.floats(),
@@ -113,10 +119,12 @@ static __global__ void residual_add(const float* a, const float* b, float* outpu
 // The trunk's first block and the NextN block use the same dense SwiGLU.
 class DenseFeedForward {
 public:
-    DenseFeedForward(const GgufFile& f, int layer, cudaStream_t stream)
+    DenseFeedForward(const GgufFile& f, int layer, cudaStream_t stream, int batch_rows)
         : stream_(stream), clamp_(clamp_for(f, layer)), prefix_("blk." + std::to_string(layer) + "."),
           gate_(f, prefix_ + "ffn_gate.weight"), up_(f, prefix_ + "ffn_up.weight"),
-          down_(f, prefix_ + "ffn_down.weight") {}
+          down_(f, prefix_ + "ffn_down.weight"),
+          quantized_(kernels::native_q8_1_bytes(ffn_width) * batch_rows),
+          a_(ffn_width * batch_rows * sizeof(float)), b_(ffn_width * batch_rows * sizeof(float)) {}
 
     void step(const float* input, float* output, int rows) {
         kernels::native_quantize_q8_1_batch(input, quantized_.data(), hidden_width, rows, stream_);
@@ -146,8 +154,7 @@ private:
     float clamp_;
     std::string prefix_;
     Weight gate_, up_, down_;
-    Buffer quantized_{kernels::native_q8_1_bytes(ffn_width) * max_prefill_rows};
-    Buffer a_{ffn_width * max_prefill_rows * sizeof(float)}, b_{ffn_width * max_prefill_rows * sizeof(float)};
+    Buffer quantized_, a_, b_;
 };
 
 }  // namespace strata::gigachat4::detail

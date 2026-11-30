@@ -208,6 +208,7 @@ __global__ void apply_gate(float* x, const float* gate, int n) {
 struct SparseAttention::Impl {
     std::string prefix;
     int context, position = 0;
+    const int batch_rows;
     cudaStream_t stream;
     Blas blas;
     RopeParameters rope;
@@ -218,18 +219,19 @@ struct SparseAttention::Impl {
     Projection index_w, gate_w, out_w;
     HeadMatrix k_b, v_b;
     Buffer keys, index_keys;
-    Buffer quantized{kernels::native_q8_1_bytes(expanded_value_width) * max_prefill_rows};
-    Buffer qr{q_rank * max_prefill_rows * sizeof(float)}, q_raw{mla_heads * q_width * max_prefill_rows * sizeof(float)};
-    Buffer q_nope{mla_heads * ordinary_width * sizeof(__half)}, q{mla_heads * mla_key_width * max_prefill_rows * sizeof(float)};
-    Buffer kv_raw{mla_key_width * max_prefill_rows * sizeof(float)}, kv{latent_width * sizeof(float)};
-    Buffer iq_raw{indexer_heads * indexer_width * max_prefill_rows * sizeof(float)}, iq{indexer_heads * indexer_width * max_prefill_rows * sizeof(__half)};
-    Buffer ik{indexer_width * max_prefill_rows * sizeof(float)}, iw{indexer_heads * max_prefill_rows * sizeof(float)};
-    Buffer attn{mla_heads * latent_width * max_prefill_rows * sizeof(float)}, attn_half{mla_heads * latent_width * sizeof(__half)};
-    Buffer expanded{expanded_value_width * max_prefill_rows * sizeof(float)}, gate{expanded_value_width * max_prefill_rows * sizeof(float)};
+    Buffer quantized{kernels::native_q8_1_bytes(expanded_value_width) * batch_rows};
+    Buffer qr{q_rank * batch_rows * sizeof(float)}, q_raw{mla_heads * q_width * batch_rows * sizeof(float)};
+    Buffer q_nope{mla_heads * ordinary_width * sizeof(__half)}, q{mla_heads * mla_key_width * batch_rows * sizeof(float)};
+    Buffer kv_raw{mla_key_width * batch_rows * sizeof(float)}, kv{latent_width * sizeof(float)};
+    Buffer iq_raw{indexer_heads * indexer_width * batch_rows * sizeof(float)}, iq{indexer_heads * indexer_width * batch_rows * sizeof(__half)};
+    Buffer ik{indexer_width * batch_rows * sizeof(float)}, iw{indexer_heads * batch_rows * sizeof(float)};
+    Buffer attn{mla_heads * latent_width * batch_rows * sizeof(float)}, attn_half{mla_heads * latent_width * sizeof(__half)};
+    Buffer expanded{expanded_value_width * batch_rows * sizeof(float)}, gate{expanded_value_width * batch_rows * sizeof(float)};
 
-    Impl(const GgufFile& f, int layer, int cap, cudaStream_t s)
-        : prefix(validated_layer(layer)), context(validated_context(cap)), stream(s), blas(s), rope(yarn(f)), eps(epsilon(f)),
-          q_norm(f, prefix + "attn_q_a_norm"), kv_norm(f, prefix + "attn_kv_a_norm"),
+    Impl(const GgufFile& f, int layer, int cap, cudaStream_t s, int rows)
+        : prefix(validated_layer(layer)), context(validated_context(cap)), batch_rows(detail::validated_batch_rows(rows)),
+          stream(s), blas(s), rope(yarn(f)), eps(epsilon(f)),
+          q_norm(f, prefix + "attn_q_a_norm", batch_rows), kv_norm(f, prefix + "attn_kv_a_norm", batch_rows),
           q_a(f, prefix + "attn_q_a.weight"), q_b(f, prefix + "attn_q_b.weight"),
           kv_a(f, prefix + "attn_kv_a_mqa.weight"), index_q(f, prefix + "indexer.attn_q_b.weight"),
           index_k(f, prefix + "indexer.attn_k.weight"), index_norm(f, prefix + "indexer.k_norm.weight"),
@@ -240,7 +242,7 @@ struct SparseAttention::Impl {
           index_keys(static_cast<size_t>(context) * indexer_width * sizeof(__half)) {}
 
     void step(SparseMlaWorkspace& workspace, const float* input, float* output, int rows) {
-        if (rows <= 0 || rows > max_prefill_rows || rows > context - position)
+        if (rows <= 0 || rows > batch_rows || rows > context - position)
             throw std::runtime_error("Invalid GigaChat4 sparse attention batch or context exhausted");
         const bool uses_index = output && position + rows > indexer_top_k;
         const auto quantize = [&](const float* source, int width) {
@@ -315,7 +317,9 @@ struct SparseAttention::Impl {
 };
 
 SparseAttention::SparseAttention(const GgufFile& f, int layer, int context, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(f, layer, context, stream)) {}
+    : SparseAttention(f, layer, context, stream, default_prefill_rows) {}
+SparseAttention::SparseAttention(const GgufFile& f, int layer, int context, cudaStream_t stream, int batch_rows)
+    : impl_(std::make_unique<Impl>(f, layer, context, stream, batch_rows)) {}
 SparseAttention::~SparseAttention() = default;
 void SparseAttention::step(SparseMlaWorkspace& w, const float* input, float* output, int rows) { impl_->step(w, input, output, rows); }
 

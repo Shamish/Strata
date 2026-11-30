@@ -15,6 +15,7 @@ class SparseMlaWorkspace;
 class SparseAttention {
 public:
     SparseAttention(const GgufFile& file, int layer, int context, cudaStream_t stream);
+    SparseAttention(const GgufFile& file, int layer, int context, cudaStream_t stream, int batch_rows);
     ~SparseAttention();
 
     // Workspace and activations belong to the same CUDA device and stream.

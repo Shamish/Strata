@@ -46,14 +46,15 @@ __global__ void prepare_decay(float* alpha, float* beta, const float* dt, const 
 struct RecurrentAttention::Impl {
     std::string prefix;
     cudaStream_t stream;
+    const int batch_rows;
     float eps;
     Weight qkv_w, z_w, alpha_w, beta_w, conv_w, dt, a, gamma, attn_out;
 
-    Buffer quantized{kernels::native_q8_1_bytes(value_width) * max_prefill_rows};
-    Buffer qkv{channels * max_prefill_rows * sizeof(float)}, z{value_width * max_prefill_rows * sizeof(float)};
-    Buffer alpha{value_heads * max_prefill_rows * sizeof(float)}, beta{value_heads * max_prefill_rows * sizeof(float)};
+    Buffer quantized{kernels::native_q8_1_bytes(value_width) * batch_rows};
+    Buffer qkv{channels * batch_rows * sizeof(float)}, z{value_width * batch_rows * sizeof(float)};
+    Buffer alpha{value_heads * batch_rows * sizeof(float)}, beta{value_heads * batch_rows * sizeof(float)};
     Buffer conv{channels * sizeof(float) * (batched_recurrence_enabled() ? recurrent_batch_rows : 1)};
-    Buffer step_output{value_width * max_prefill_rows * sizeof(float)};
+    Buffer step_output{value_width * batch_rows * sizeof(float)};
     static constexpr size_t history_floats = channels * 3;
     static constexpr size_t state_floats = head_width * head_width * value_heads;
     static constexpr size_t checkpoint_stride = history_floats + state_floats;
@@ -61,8 +62,8 @@ struct RecurrentAttention::Impl {
     std::unique_ptr<Buffer> checkpoints;
     int captured = 0;
 
-    Impl(const GgufFile& f, int layer, cudaStream_t s)
-        : prefix("blk." + std::to_string(layer) + "."), stream(s), eps(epsilon(f)),
+    Impl(const GgufFile& f, int layer, cudaStream_t s, int rows)
+        : prefix("blk." + std::to_string(layer) + "."), stream(s), batch_rows(detail::validated_batch_rows(rows)), eps(epsilon(f)),
           qkv_w(f, prefix + "attn_qkv.weight"), z_w(f, prefix + "attn_gate.weight"),
           alpha_w(f, prefix + "ssm_alpha.weight"), beta_w(f, prefix + "ssm_beta.weight"),
           conv_w(f, prefix + "ssm_conv1d.weight"), dt(f, prefix + "ssm_dt.bias"),
@@ -84,7 +85,7 @@ struct RecurrentAttention::Impl {
     }
 
     void step(const float* input, float* output, int rows, bool capture) {
-        if (rows <= 0 || rows > max_prefill_rows) throw std::runtime_error("Invalid GigaChat4 recurrent batch");
+        if (rows <= 0 || rows > batch_rows) throw std::runtime_error("Invalid GigaChat4 recurrent batch");
         if (capture && (!checkpoints || rows > max_mtp_drafts + 1))
             throw std::runtime_error("Invalid GigaChat4 checkpoint batch");
         captured = capture ? rows - 1 : 0;
@@ -127,7 +128,9 @@ struct RecurrentAttention::Impl {
 };
 
 RecurrentAttention::RecurrentAttention(const GgufFile& f, int layer, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(f, layer, stream)) {}
+    : RecurrentAttention(f, layer, stream, default_prefill_rows) {}
+RecurrentAttention::RecurrentAttention(const GgufFile& f, int layer, cudaStream_t stream, int batch_rows)
+    : impl_(std::make_unique<Impl>(f, layer, stream, batch_rows)) {}
 RecurrentAttention::~RecurrentAttention() = default;
 void RecurrentAttention::step(const float* input, float* output, int rows, bool capture) { impl_->step(input, output, rows, capture); }
 void RecurrentAttention::enable_checkpoints() { impl_->enable_checkpoints(); }
@@ -135,19 +138,20 @@ void RecurrentAttention::restore_after(int rows) { impl_->restore_after(rows); }
 
 struct DenseRecurrentBlock::Impl {
     cudaStream_t stream;
+    const int batch_rows;
     float eps;
     Norm before_attn, after_attn, before_ffn, after_ffn;
     RecurrentAttention attention;
     detail::DenseFeedForward ffn;
-    Buffer norm{hidden_width * max_prefill_rows * sizeof(float)}, activation{hidden_width * max_prefill_rows * sizeof(float)}, residual{hidden_width * max_prefill_rows * sizeof(float)};
+    Buffer norm{hidden_width * batch_rows * sizeof(float)}, activation{hidden_width * batch_rows * sizeof(float)}, residual{hidden_width * batch_rows * sizeof(float)};
 
-    Impl(const GgufFile& f, cudaStream_t s)
-        : stream(s), eps(epsilon(f)),
-          before_attn(f, "blk.0.attn_norm"), after_attn(f, "blk.0.post_attention_norm"),
-          before_ffn(f, "blk.0.ffn_norm"), after_ffn(f, "blk.0.post_ffw_norm"), attention(f, 0, s), ffn(f, 0, s) {}
+    Impl(const GgufFile& f, cudaStream_t s, int rows)
+        : stream(s), batch_rows(detail::validated_batch_rows(rows)), eps(epsilon(f)),
+          before_attn(f, "blk.0.attn_norm", batch_rows), after_attn(f, "blk.0.post_attention_norm", batch_rows),
+          before_ffn(f, "blk.0.ffn_norm", batch_rows), after_ffn(f, "blk.0.post_ffw_norm", batch_rows), attention(f, 0, s, batch_rows), ffn(f, 0, s, batch_rows) {}
 
     void step(const float* input, float* output, int rows, bool capture) {
-        if (rows <= 0 || rows > max_prefill_rows) throw std::runtime_error("Invalid GigaChat4 dense batch");
+        if (rows <= 0 || rows > batch_rows) throw std::runtime_error("Invalid GigaChat4 dense batch");
         const int n = hidden_width * rows;
         before_attn.apply(input, norm.floats(), eps, stream, rows);
         attention.step(norm.floats(), activation.floats(), rows, capture);
@@ -166,7 +170,9 @@ struct DenseRecurrentBlock::Impl {
 };
 
 DenseRecurrentBlock::DenseRecurrentBlock(const GgufFile& file, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(file, stream)) {}
+    : DenseRecurrentBlock(file, stream, default_prefill_rows) {}
+DenseRecurrentBlock::DenseRecurrentBlock(const GgufFile& file, cudaStream_t stream, int batch_rows)
+    : impl_(std::make_unique<Impl>(file, stream, batch_rows)) {}
 DenseRecurrentBlock::~DenseRecurrentBlock() = default;
 void DenseRecurrentBlock::step(const float* input, float* output, int rows, bool capture) { impl_->step(input, output, rows, capture); }
 void DenseRecurrentBlock::enable_checkpoints() { impl_->attention.enable_checkpoints(); }

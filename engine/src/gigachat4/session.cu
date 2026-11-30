@@ -82,13 +82,13 @@ struct RoutedBlock {
     std::unique_ptr<RecurrentAttention> recurrent;
     std::unique_ptr<SparseAttention> sparse;
 
-    RoutedBlock(const GgufFile& f, int layer, LayerKind kind, int ctx, cudaStream_t stream)
+    RoutedBlock(const GgufFile& f, int layer, LayerKind kind, int ctx, cudaStream_t stream, int batch_rows)
         : prefix("blk." + std::to_string(layer) + "."),
-          attn_norm(f, prefix + "attn_norm"), attn_post(f, prefix + "post_attention_norm"),
-          ffn_norm(f, prefix + "ffn_norm"), ffn_post(f, prefix + "post_ffw_norm"), moe(f, layer) {
+          attn_norm(f, prefix + "attn_norm", batch_rows), attn_post(f, prefix + "post_attention_norm", batch_rows),
+          ffn_norm(f, prefix + "ffn_norm", batch_rows), ffn_post(f, prefix + "post_ffw_norm", batch_rows), moe(f, layer) {
         switch (kind) {
-        case LayerKind::recurrent: recurrent = std::make_unique<RecurrentAttention>(f, layer, stream); break;
-        case LayerKind::sparse: sparse = std::make_unique<SparseAttention>(f, layer, ctx, stream); break;
+        case LayerKind::recurrent: recurrent = std::make_unique<RecurrentAttention>(f, layer, stream, batch_rows); break;
+        case LayerKind::sparse: sparse = std::make_unique<SparseAttention>(f, layer, ctx, stream, batch_rows); break;
         default: throw std::runtime_error("Unexpected GigaChat4 trunk layer kind");
         }
     }
@@ -116,14 +116,15 @@ constexpr int speculative_rows = max_mtp_drafts + 1;
 
 struct MtpState {
     MtpDraft draft;
-    Buffer previous{(max_prefill_rows + 1) * hidden_width * sizeof(float)};
+    Buffer previous;
     Buffer draft_hidden{hidden_width * sizeof(float)};
     Buffer draft_logits;
     Buffer candidates{2 * speculative_rows * sizeof(int32_t)};
 
     MtpState(const GgufFile& f, int context, int vocabulary, cudaStream_t stream,
-             const Weight& trunk_embedding, const Weight& trunk_head)
-        : draft(f, context, stream, trunk_embedding, trunk_head), draft_logits(vocabulary * sizeof(float)) {
+             const Weight& trunk_embedding, const Weight& trunk_head, int batch_rows)
+        : draft(f, context, stream, trunk_embedding, trunk_head, batch_rows),
+          previous((batch_rows + 1) * hidden_width * sizeof(float)), draft_logits(vocabulary * sizeof(float)) {
         check(cudaMemsetAsync(previous.data(), 0, hidden_width * sizeof(float), stream));
     }
 };
@@ -133,6 +134,7 @@ struct MtpState {
 struct CudaSession::Impl {
     ModelLayout layout;
     int capacity, prefill_batch, position = 0;
+    const int batch_rows;
     cudaStream_t stream;
     float eps, limit;
     SparseMlaWorkspace workspace;
@@ -142,31 +144,33 @@ struct CudaSession::Impl {
     Norm output_norm;
     Weight embedding;
     std::unique_ptr<Weight> output;
-    Buffer token{max_prefill_rows * sizeof(int32_t)}, row{max_prefill_rows * hidden_width * sizeof(float)},
-        a{max_prefill_rows * hidden_width * sizeof(float)}, b{max_prefill_rows * hidden_width * sizeof(float)};
+    Buffer token{batch_rows * sizeof(int32_t)}, row{batch_rows * hidden_width * sizeof(float)},
+        a{batch_rows * hidden_width * sizeof(float)}, b{batch_rows * hidden_width * sizeof(float)};
     Buffer quantized;
     std::unique_ptr<MtpState> mtp;
     Buffer logits, winners, selected;
     bool logits_available = false;
 
     Impl(const GgufFile& f, int ctx, cudaStream_t s, bool enable_mtp, int batch)
-        : layout(load_layout(f)), capacity(ctx), prefill_batch(batch), stream(s), eps(detail::epsilon(f)), limit(read_logit_limit(f)),
-          workspace(ctx, s, std::max(batch, enable_mtp ? speculative_rows : 1)), moe_workspace(s),
-          first(f, s), output_norm(f, "output_norm"), embedding(f, "token_embd.weight"),
+        : layout(load_layout(f)), capacity(ctx), prefill_batch(detail::validated_batch_rows(batch)),
+          batch_rows(std::max(prefill_batch, enable_mtp ? speculative_rows : 1)),
+          stream(s), eps(detail::epsilon(f)), limit(read_logit_limit(f)),
+          workspace(ctx, s, batch_rows), moe_workspace(s, batch_rows),
+          first(f, s, batch_rows), output_norm(f, "output_norm", batch_rows), embedding(f, "token_embd.weight"),
           quantized(kernels::native_q8_1_bytes(hidden_width, enable_mtp ? speculative_rows : 1)),
           logits(layout.vocabulary * (enable_mtp ? speculative_rows : 1) * sizeof(float)),
           winners(((layout.vocabulary + threads - 1) / threads) * (enable_mtp ? speculative_rows : 1) * sizeof(BestToken)),
           selected((enable_mtp ? speculative_rows : 1) * sizeof(int32_t)) {
-        if (!stream || prefill_batch <= 0 || prefill_batch > max_prefill_rows)
+        if (!stream)
             throw std::runtime_error("Invalid GigaChat4 stream or prefill batch");
         if (!kernels::embed_type_supported(embedding.type))
             throw std::runtime_error("Unsupported GigaChat4 embedding type");
         if (const auto* tensor = f.find("output.weight")) output = std::make_unique<Weight>(f, *tensor);
         for (size_t i = 1; i + 1 < layout.layers.size(); ++i) {
-            layers.push_back(std::make_unique<RoutedBlock>(f, i, layout.layers[i], ctx, stream));
+            layers.push_back(std::make_unique<RoutedBlock>(f, i, layout.layers[i], ctx, stream, batch_rows));
         }
         if (enable_mtp) {
-            mtp = std::make_unique<MtpState>(f, ctx, layout.vocabulary, stream, embedding, output ? *output : embedding);
+            mtp = std::make_unique<MtpState>(f, ctx, layout.vocabulary, stream, embedding, output ? *output : embedding, batch_rows);
             first.enable_checkpoints();
             for (auto& layer : layers) {
                 if (layer->recurrent) layer->recurrent->enable_checkpoints();

@@ -72,33 +72,34 @@ float read_limit(const GgufFile& f) {
 
 struct MtpDraft::Impl {
     cudaStream_t stream;
+    const int batch_rows;
     float eps, limit;
     DraftWeights weights;
     Weight merge;
     Norm embedding_norm, hidden_norm, before_attn, after_attn, before_ffn, after_ffn, head_norm;
     SparseAttention attention;
     detail::DenseFeedForward ffn;
-    Buffer e{hidden_width * max_prefill_rows * sizeof(float)}, h{hidden_width * max_prefill_rows * sizeof(float)},
-        fused{merged_width * max_prefill_rows * sizeof(float)}, residual{hidden_width * max_prefill_rows * sizeof(float)},
-        norm{hidden_width * max_prefill_rows * sizeof(float)}, activation{hidden_width * max_prefill_rows * sizeof(float)};
-    Buffer quantized{kernels::native_q8_1_bytes(merged_width) * max_prefill_rows};
+    Buffer e{hidden_width * batch_rows * sizeof(float)}, h{hidden_width * batch_rows * sizeof(float)},
+        fused{merged_width * batch_rows * sizeof(float)}, residual{hidden_width * batch_rows * sizeof(float)},
+        norm{hidden_width * batch_rows * sizeof(float)}, activation{hidden_width * batch_rows * sizeof(float)};
+    Buffer quantized{kernels::native_q8_1_bytes(merged_width) * batch_rows};
 
-    Impl(const GgufFile& f, int context, cudaStream_t s, const Weight* trunk_embedding, const Weight* trunk_head)
-        : stream(s), eps(detail::epsilon(f)), limit(read_limit(f)), weights(f, trunk_embedding, trunk_head),
+    Impl(const GgufFile& f, int context, cudaStream_t s, const Weight* trunk_embedding, const Weight* trunk_head, int rows)
+        : stream(s), batch_rows(detail::validated_batch_rows(rows)), eps(detail::epsilon(f)), limit(read_limit(f)), weights(f, trunk_embedding, trunk_head),
           merge(f, "blk.32.nextn.eh_proj.weight"),
-          embedding_norm(f, "blk.32.nextn.enorm"), hidden_norm(f, "blk.32.nextn.hnorm"),
-          before_attn(f, "blk.32.attn_norm"), after_attn(f, "blk.32.post_attention_norm"),
-          before_ffn(f, "blk.32.ffn_norm"), after_ffn(f, "blk.32.post_ffw_norm"),
+          embedding_norm(f, "blk.32.nextn.enorm", batch_rows), hidden_norm(f, "blk.32.nextn.hnorm", batch_rows),
+          before_attn(f, "blk.32.attn_norm", batch_rows), after_attn(f, "blk.32.post_attention_norm", batch_rows),
+          before_ffn(f, "blk.32.ffn_norm", batch_rows), after_ffn(f, "blk.32.post_ffw_norm", batch_rows),
           head_norm(f, f.find("blk.32.nextn.shared_head_norm.weight")
-                           ? "blk.32.nextn.shared_head_norm" : "output_norm"),
-          attention(f, draft_layer, context, s), ffn(f, draft_layer, s) {
+                           ? "blk.32.nextn.shared_head_norm" : "output_norm", batch_rows),
+          attention(f, draft_layer, context, s, batch_rows), ffn(f, draft_layer, s, batch_rows) {
         if (!stream || !kernels::embed_type_supported(weights.embedding->type))
             throw std::runtime_error("Unsupported GigaChat4 draft stream or embedding");
     }
 
     void step(SparseMlaWorkspace& workspace, const int32_t* tokens, const float* previous,
               float* hidden, float* logits, int rows) {
-        if (!tokens || !previous || rows <= 0 || rows > max_prefill_rows)
+        if (!tokens || !previous || rows <= 0 || rows > batch_rows)
             throw std::runtime_error("Invalid GigaChat4 MTP inputs");
         const int n = hidden_width * rows;
         const int blocks = (n + threads - 1) / threads;
@@ -139,11 +140,14 @@ struct MtpDraft::Impl {
 };
 
 MtpDraft::MtpDraft(const GgufFile& f, int context, cudaStream_t stream)
-    : impl_(std::make_unique<Impl>(f, context, stream, nullptr, nullptr)) {}
+    : impl_(std::make_unique<Impl>(f, context, stream, nullptr, nullptr, default_prefill_rows)) {}
 
 MtpDraft::MtpDraft(const GgufFile& f, int context, cudaStream_t stream, const Weight& trunk_embedding,
                    const Weight& trunk_head)
-    : impl_(std::make_unique<Impl>(f, context, stream, &trunk_embedding, &trunk_head)) {}
+    : MtpDraft(f, context, stream, trunk_embedding, trunk_head, default_prefill_rows) {}
+MtpDraft::MtpDraft(const GgufFile& f, int context, cudaStream_t stream, const Weight& trunk_embedding,
+                   const Weight& trunk_head, int batch_rows)
+    : impl_(std::make_unique<Impl>(f, context, stream, &trunk_embedding, &trunk_head, batch_rows)) {}
 MtpDraft::~MtpDraft() = default;
 
 void MtpDraft::step(SparseMlaWorkspace& w, const int32_t* tokens, const float* previous,

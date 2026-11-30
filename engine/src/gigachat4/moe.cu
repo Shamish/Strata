@@ -102,25 +102,33 @@ __global__ void route(const float* logits, const float* bias, int32_t* ids, floa
 
 // Each selected slot contributes one bit. A scan compacts groups of up to
 // four slots for each expert. Scatter destinations retain their original order.
-constexpr int mask_words = (selected * max_prefill_rows + 63) / 64;
+template <int MaxRows, int Shards>
 __global__ void group_experts(const int32_t* ids, int slots, kernels::IndexedExpertGroup* groups, int32_t* group_count) {
+    static_assert(expert_count % Shards == 0);
+    constexpr int experts_per_shard = expert_count / Shards;
+    constexpr int mask_words = (selected * MaxRows + 63) / 64;
     using Scan = cub::BlockScan<int, threads>;
     __shared__ Scan::TempStorage scan;
-    __shared__ unsigned long long by_expert[expert_count][mask_words];
+    __shared__ unsigned long long by_expert[experts_per_shard][mask_words];
+    __shared__ int first_group;
     const int lane = threadIdx.x;
-    if (lane < expert_count) {
+    const int first_expert = blockIdx.x * experts_per_shard;
+    if (lane < experts_per_shard) {
         for (int i = 0; i < mask_words; ++i) by_expert[lane][i] = 0;
     }
     __syncthreads();
     for (int slot = lane; slot < slots; slot += threads) {
-        atomicOr(&by_expert[ids[slot]][slot / 64], 1ull << (slot % 64));
+        const int local_expert = ids[slot] - first_expert;
+        if (local_expert >= 0 && local_expert < experts_per_shard) {
+            atomicOr(&by_expert[local_expert][slot / 64], 1ull << (slot % 64));
+        }
     }
     __syncthreads();
 
     const int words = (slots + 63) / 64;
     unsigned long long masks[mask_words]{};
     int occurrences = 0;
-    if (lane < expert_count) {
+    if (lane < experts_per_shard) {
         for (int i = 0; i < words; ++i) {
             masks[i] = by_expert[lane][i];
             occurrences += __popcll(masks[i]);
@@ -130,12 +138,18 @@ __global__ void group_experts(const int32_t* ids, int slots, kernels::IndexedExp
     const int n = (occurrences + members - 1) / members;
     int offset, total;
     Scan(scan).ExclusiveSum(n, offset, total);
-    if (lane == 0) *group_count = total;
+    if constexpr (Shards == 1) {
+        if (lane == 0) *group_count = total;
+    } else {
+        if (lane == 0) first_group = atomicAdd(group_count, total);
+        __syncthreads();
+        offset += first_group;
+    }
 
     int word = 0;
     for (int j = 0; j < n; ++j) {
         kernels::IndexedExpertGroup group;
-        group.expert = lane;
+        group.expert = first_expert + lane;
         for (int i = 0; i < members; ++i) {
             while (word < words && !masks[word]) ++word;
             group.slots[i] = word < words ? word * 64 + __ffsll(masks[word]) - 1 : -1;
@@ -149,17 +163,18 @@ __global__ void group_experts(const int32_t* ids, int slots, kernels::IndexedExp
 
 struct MoeWorkspace::Impl {
     cudaStream_t stream;
+    const int batch_rows;
     Blas blas;
 
-    Buffer quantized{max_prefill_rows * std::max(kernels::native_q8_1_bytes(embedding),
+    Buffer quantized{batch_rows * std::max(kernels::native_q8_1_bytes(embedding),
                                               kernels::native_q8_1_bytes(expert_width, selected))};
-    Buffer groups{selected * max_prefill_rows * sizeof(kernels::IndexedExpertGroup)}, group_count{sizeof(int32_t)};
-    Buffer logits{expert_count * max_prefill_rows * sizeof(float)}, ids{selected * max_prefill_rows * sizeof(int32_t)}, weights{selected * max_prefill_rows * sizeof(float)};
-    Buffer routed_gate{expert_width * selected * max_prefill_rows * sizeof(float)}, routed_up{expert_width * selected * max_prefill_rows * sizeof(float)};
-    Buffer routed_down{embedding * selected * max_prefill_rows * sizeof(float)};
-    Buffer shared_a{expert_width * max_prefill_rows * sizeof(float)}, shared_b{expert_width * max_prefill_rows * sizeof(float)}, shared_out{embedding * max_prefill_rows * sizeof(float)};
+    Buffer groups{selected * batch_rows * sizeof(kernels::IndexedExpertGroup)}, group_count{sizeof(int32_t)};
+    Buffer logits{expert_count * batch_rows * sizeof(float)}, ids{selected * batch_rows * sizeof(int32_t)}, weights{selected * batch_rows * sizeof(float)};
+    Buffer routed_gate{expert_width * selected * batch_rows * sizeof(float)}, routed_up{expert_width * selected * batch_rows * sizeof(float)};
+    Buffer routed_down{embedding * selected * batch_rows * sizeof(float)};
+    Buffer shared_a{expert_width * batch_rows * sizeof(float)}, shared_b{expert_width * batch_rows * sizeof(float)}, shared_out{embedding * batch_rows * sizeof(float)};
 
-    explicit Impl(cudaStream_t s) : stream(s), blas(s) {}
+    Impl(cudaStream_t s, int rows) : stream(s), batch_rows(detail::validated_batch_rows(rows)), blas(s) {}
 };
 
 struct MoeFeedForward::Impl {
@@ -193,7 +208,7 @@ struct MoeFeedForward::Impl {
     }
 
     void step(MoeWorkspace::Impl& scratch, const float* input, float* output, int rows) {
-        if (rows <= 0 || rows > max_prefill_rows) throw std::runtime_error("Invalid GigaChat4 MoE batch");
+        if (rows <= 0 || rows > scratch.batch_rows) throw std::runtime_error("Invalid GigaChat4 MoE batch");
         const auto stream = scratch.stream;
         constexpr float alpha = 1.0f, beta = 0.0f;
         // Use the decode accumulator for routing. Small score differences can change the selected experts.
@@ -210,8 +225,16 @@ struct MoeFeedForward::Impl {
         const int slots = selected * rows;
         const bool grouped = rows > max_mtp_drafts + 1 && gate.type == 12 && up.type == 12;
         if (grouped) {
-            group_experts<<<1, threads, 0, stream>>>(scratch.ids.as<int32_t>(), slots,
-                scratch.groups.as<kernels::IndexedExpertGroup>(), scratch.group_count.as<int32_t>());
+            const auto* ids = scratch.ids.as<int32_t>();
+            auto* groups = scratch.groups.as<kernels::IndexedExpertGroup>();
+            auto* count = scratch.group_count.as<int32_t>();
+            if (rows <= 128) {
+                group_experts<128, 1><<<1, threads, 0, stream>>>(ids, slots, groups, count);
+            } else {
+                // Split the masks to keep the same shared-memory footprint at 256 rows.
+                check(cudaMemsetAsync(count, 0, sizeof(*count), stream));
+                group_experts<max_prefill_rows, 2><<<2, threads, 0, stream>>>(ids, slots, groups, count);
+            }
             check(cudaGetLastError());
         }
         project_routed(scratch, gate, scratch.routed_gate, slots, selected, grouped);
@@ -238,7 +261,9 @@ struct MoeFeedForward::Impl {
     }
 };
 
-MoeWorkspace::MoeWorkspace(cudaStream_t stream) : impl_(std::make_unique<Impl>(stream)) {}
+MoeWorkspace::MoeWorkspace(cudaStream_t stream) : MoeWorkspace(stream, default_prefill_rows) {}
+MoeWorkspace::MoeWorkspace(cudaStream_t stream, int batch_rows)
+    : impl_(std::make_unique<Impl>(stream, batch_rows)) {}
 MoeWorkspace::~MoeWorkspace() = default;
 
 MoeFeedForward::MoeFeedForward(const GgufFile& f, int layer) : impl_(std::make_unique<Impl>(f, layer)) {}

@@ -8,7 +8,7 @@ namespace strata { class GgufFile; }
 namespace strata::gigachat4 {
 
 inline constexpr int hidden_width = 2560;
-inline constexpr int max_prefill_rows = 128;
+inline constexpr int max_prefill_rows = 256;
 inline constexpr int default_prefill_rows = 128;
 inline constexpr int max_mtp_drafts = 3;
 
@@ -17,6 +17,7 @@ inline constexpr int max_mtp_drafts = 3;
 class RecurrentAttention {
 public:
     RecurrentAttention(const GgufFile& file, int layer, cudaStream_t stream);
+    RecurrentAttention(const GgufFile& file, int layer, cudaStream_t stream, int batch_rows);
     ~RecurrentAttention();
     void step(const float* input, float* output, int rows = 1, bool capture = false);
     void enable_checkpoints();
@@ -34,6 +35,7 @@ private:
 class DenseRecurrentBlock {
 public:
     DenseRecurrentBlock(const GgufFile& file, cudaStream_t stream);
+    DenseRecurrentBlock(const GgufFile& file, cudaStream_t stream, int batch_rows);
     ~DenseRecurrentBlock();
     void step(const float* input, float* output, int rows = 1, bool capture = false);
     void enable_checkpoints();
